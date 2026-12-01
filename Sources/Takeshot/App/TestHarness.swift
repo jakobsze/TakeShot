@@ -96,7 +96,11 @@ enum TestHarness {
         base.layouts = []
         base.captions = []
         let baseState = makeState(model, base)
-        let clickT = baseState.cursor.clicks.first.map { $0.t + 0.08 }
+        // The first click inside the recorded area (a window recording logs clicks
+        // elsewhere too; no cursor or ripple is drawn for those).
+        let clickT = baseState.cursor.clicks.first {
+            (0.02...0.98).contains($0.position.x) && (0.02...0.98).contains($0.position.y) && $0.t < d - 0.6
+        }.map { $0.t + 0.08 }
         let moving = movingTime(baseState, duration: d)
         // Times: plain frame, zoomed frame, moving cursor, (click), near end.
         // plus two mid-transition frames (zoom-in of the main range, and the
@@ -150,6 +154,15 @@ enum TestHarness {
             ("captions.show", { $0.captions = [CaptionSegment(start: 0, end: d, text: "QA caption line")]; $0.style.showCaptions = true }),
             ("captions.size", { $0.captions = [CaptionSegment(start: 0, end: d, text: "QA caption line")]; $0.style.showCaptions = true; $0.style.captionsSize = 2.2 }),
             ("clip.hideCursor", { $0.clips[0].hideCursor = true }),
+            ("cursor.dot", { $0.style.cursorStyle = .dot }),
+            ("cursor.highlight", { $0.style.cursorStyle = .highlight }),
+            ("cursor.sizeRange", { $0.cursorSizes = [CursorSizeRange(start: 0, end: d, scale: 0.4)] }),
+            ("device.laptop", { $0.style.deviceFrame = .laptop }),
+            ("device.display", { $0.style.deviceFrame = .display }),
+            ("device.phone", { $0.style.deviceFrame = .phone }),
+            ("brand.logo", { $0.style.logoPath = Wallpaper.all.first?.path; $0.style.logoSize = 0.3 }),
+            ("brand.introCard", { $0.style.introTitle = "QA intro"; $0.style.introDuration = d * 0.5 }),
+            ("brand.outroCard", { $0.style.outroTitle = "QA outro"; $0.style.outroDuration = 1 }),
             ("clip.speed", { $0.clips[0].speed = 2 }),
         ]
         if clickT != nil {
@@ -333,12 +346,21 @@ enum TestHarness {
             ("mp4-prores(→mov)-720-24", settings(.mp4, .prores, .p720, 24)),
             ("gif-15-640", settings(.gif, gifFps: 15, gifWidth: 640)),
             ("gif-30-960", settings(.gif, gifFps: 30, gifWidth: 960)),
+            ("gif-15-640-nodither", { var s = settings(.gif, gifFps: 15, gifWidth: 640); s.gifDither = false; return s }()),
+            ("apng-15-640", settings(.apng, gifFps: 15, gifWidth: 640)),
+            ("mov-proresHQ-1080-30", settings(.mov, .proresHQ, .p1080, 30)),
+            ("mov-proresLT-720-30", settings(.mov, .proresLT, .p720, 30)),
+            ("mov-prores4444-720-30", settings(.mov, .prores4444, .p720, 30)),
+            ("mov-prores-pcm-720-30", { var s = settings(.mov, .prores, .p720, 30); s.pcmAudio = true; return s }()),
+            ("alpha-hevc-720-30", { var s = settings(.mov, .hevc, .p720, 30); s.transparentBackground = true; return s }()),
+            ("alpha-prores4444-720-30", { var s = settings(.mov, .prores4444, .p720, 30); s.transparentBackground = true; return s }()),
+            ("mp4-h264-1080-60-social-multipass", { var s = settings(); s.multiPass = true; return s }()),
+            ("mp4-h264-1080-60-social-loudness", { var s = settings(); s.normalizeLoudness = true; return s }()),
         ]
         var failures = 0
         var sizes: [String: Int] = [:]
         for (name, s) in cases {
-            let ext = (s.format == .gif) ? "gif" : ((s.format == .mov || s.codec == .prores) ? "mov" : "mp4")
-            let url = out.appendingPathComponent("\(name).\(ext)")
+            let url = out.appendingPathComponent("\(name).\(s.fileExtension)")
             let start = CACurrentMediaTime()
             do {
                 _ = try await VideoExporter.export(state: state, settings: s, destination: url, cancel: ExportJob.CancelFlag()) { _ in }
@@ -348,7 +370,7 @@ enum TestHarness {
                 var expected = state.canvasSize(shortSide: CGFloat(s.resolution.shortSide))
                 var problems: [String] = []
                 var facts = ""
-                if s.format == .gif {
+                if s.format.isAnimatedImage {
                     if expected.width > CGFloat(s.gifMaxWidth) {
                         let k = CGFloat(s.gifMaxWidth) / expected.width
                         expected = CGSize(width: CGFloat(Int(expected.width * k / 2) * 2), height: CGFloat(Int(expected.height * k / 2) * 2))
@@ -356,9 +378,16 @@ enum TestHarness {
                     let src = CGImageSourceCreateWithURL(url as CFURL, nil)
                     let count = src.map { CGImageSourceGetCount($0) } ?? 0
                     let first = src.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
-                    facts = "frames=\(count) size=\(first?.width ?? 0)x\(first?.height ?? 0)"
-                    let expectedFrames = Int(state.clipMap.outputDuration * Double(s.gifFps))
-                    if abs(count - expectedFrames) > 2 { problems.append("frames \(count)≠\(expectedFrames)") }
+                    // Unchanged GIF frames are merged, so check the total duration, not the count.
+                    var total = 0.0
+                    for i in 0..<count {
+                        let props = src.flatMap { CGImageSourceCopyPropertiesAtIndex($0, i, nil) } as? [CFString: Any]
+                        let dict = (props?[kCGImagePropertyGIFDictionary] ?? props?[kCGImagePropertyPNGDictionary]) as? [CFString: Any]
+                        total += (dict?[kCGImagePropertyGIFDelayTime] ?? dict?[kCGImagePropertyAPNGDelayTime]) as? Double ?? 0
+                    }
+                    facts = "frames=\(count) size=\(first?.width ?? 0)x\(first?.height ?? 0) dur=\(String(format: "%.2f", total))"
+                    if abs(total - state.clipMap.outputDuration) > 0.15 { problems.append("duration \(total)") }
+                    if count < 1 { problems.append("no frames") }
                     if first?.width != Int(expected.width) { problems.append("width") }
                 } else {
                     let asset = AVURLAsset(url: url)
@@ -372,8 +401,30 @@ enum TestHarness {
                     facts = "\(Int(size.width))x\(Int(size.height)) \(codec) \(String(format: "%.1f", fps))fps dur=\(String(format: "%.2f", dur)) audio=\(audio)"
                     if Int(size.width) != Int(expected.width) || Int(size.height) != Int(expected.height) { problems.append("size≠\(Int(expected.width))x\(Int(expected.height))") }
                     if abs(Double(fps) - Double(s.fps)) > 1.5 { problems.append("fps") }
-                    let expectCodec = s.codec == .prores ? "apcn" : (s.codec == .hevc ? "hvc1" : "avc1")
+                    let codecs: [ExportCodec: String] = [.h264: "avc1", .hevc: "hvc1", .prores: "apcn", .proresHQ: "apch", .proresLT: "apcs", .prores4444: "ap4h"]
+                    let expectCodec = codecs[s.codec] ?? "?"
                     if codec != expectCodec { problems.append("codec≠\(expectCodec)") }
+                    if s.pcmAudio, let a = try await asset.loadTracks(withMediaType: .audio).first,
+                       let desc = try await a.load(.formatDescriptions).first {
+                        let sub = CMFormatDescriptionGetMediaSubType(desc)
+                        if sub != kAudioFormatLinearPCM { problems.append("audio not PCM") }
+                    }
+                    if s.transparentBackground {
+                        let generator = AVAssetImageGenerator(asset: asset)
+                        let image = try? await generator.image(at: CMTime(seconds: 0.5, preferredTimescale: 600)).image
+                        let alpha = image.map { Self.cornerAlpha($0) } ?? 255
+                        facts += " cornerAlpha=\(alpha)"
+                        if alpha > 10 { problems.append("background not transparent") }
+                    }
+                    if s.normalizeLoudness, audio > 0, let plain = sizes.keys.contains("mp4-h264-1080-60-social") ? out.appendingPathComponent("mp4-h264-1080-60-social.mp4") : nil {
+                        let before = try await Self.loudness(of: AVURLAsset(url: plain))
+                        let loud = try await Self.loudness(of: asset)
+                        // The gain is capped (+26 dB, peaks under -1 dBFS), so very quiet
+                        // audio can't always reach the target.
+                        let reachable = min(s.loudnessTarget, before.integrated + 26)
+                        facts += " loudness \(String(format: "%.1f", before.integrated))→\(String(format: "%.1f", loud.integrated))LUFS peak=\(String(format: "%.2f", loud.peak))"
+                        if abs(loud.integrated - reachable) > 1.5 && loud.peak < 0.85 { problems.append("loudness off target") }
+                    }
                     if abs(dur - state.clipMap.outputDuration) > 0.2 { problems.append("duration") }
                     if hasAudio && audio == 0 { problems.append("no audio") }
                 }
@@ -390,6 +441,18 @@ enum TestHarness {
             if !ok { failures += 1 }
             log("\(ok ? "PASS" : "FAIL") export quality ordering web<social<studio \(web / 1024)<\(social / 1024)<\(studio / 1024)KB")
         }
+        if let multi = sizes["mp4-h264-1080-60-social-multipass"], let single = sizes["mp4-h264-1080-60-social"] {
+            log("INFO export 1080p60 social: multi-pass \(multi / 1024)KB, single pass \(single / 1024)KB")
+        }
+        // Caption files from the edit.
+        var captioned = p
+        captioned.captions = [CaptionSegment(start: 0.2, end: 1.0, text: "Hello"), CaptionSegment(start: 1.2, end: 2.4, text: "World")]
+        let captionState = makeState(model, captioned)
+        let srt = CaptionFiles.text(CaptionFiles.cues(state: captionState), format: .srt)
+        let vtt = CaptionFiles.text(CaptionFiles.cues(state: captionState), format: .vtt)
+        let captionsOK = srt.hasPrefix("1\n00:00:00,200 --> 00:00:01,000\nHello") && vtt.hasPrefix("WEBVTT") && vtt.contains("00:00:01.200 --> 00:00:02.400")
+        if !captionsOK { failures += 1 }
+        log("\(captionsOK ? "PASS" : "FAIL") export caption files srt/vtt")
         // Cancel mid-export.
         let flag = ExportJob.CancelFlag()
         let cancelURL = out.appendingPathComponent("cancel.mp4")
@@ -407,6 +470,34 @@ enum TestHarness {
             log("FAIL export cancel error=\(error)")
         }
         return failures
+    }
+
+    /// Alpha of the top-left pixel.
+    private static func cornerAlpha(_ image: CGImage) -> Int {
+        var pixel = [UInt8](repeating: 0, count: 4)
+        guard let ctx = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return 255 }
+        ctx.draw(image, in: CGRect(x: 0, y: -CGFloat(image.height) + 1, width: CGFloat(image.width), height: CGFloat(image.height)))
+        return Int(pixel[3])
+    }
+
+    private static func loudness(of asset: AVAsset) async throws -> Loudness.Measurement {
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: Loudness.floatPCM)
+        reader.add(output)
+        reader.startReading()
+        var meter = Loudness.Meter()
+        while let sample = output.copyNextSampleBuffer() {
+            Loudness.apply(gain: 1, to: sample)
+            if let block = CMSampleBufferGetDataBuffer(sample) {
+                var length = 0
+                var pointer: UnsafeMutablePointer<Int8>?
+                CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &length, totalLengthOut: nil, dataPointerOut: &pointer)
+                pointer?.withMemoryRebound(to: Float.self, capacity: length / 4) { meter.add($0, count: length / 4) }
+            }
+        }
+        return meter.result()
     }
 
     // MARK: - Editing operations
@@ -452,17 +543,47 @@ enum TestHarness {
         check("regenerateAutoZooms", true, "zooms=\(model.project.zoomRanges.count) clicks=\(model.renderState.cursor.clicks.count)")
         model.removeAllZooms()
         check("removeAllZooms", model.project.zoomRanges.isEmpty)
+        let masksBefore = model.project.masks.count
         model.addMask(kind: .pixelate)
-        check("addMask", model.project.masks.count == 1)
+        check("addMask", model.project.masks.count == masksBefore + 1)
         if case .mask(let id)? = model.selection {
             model.updateMask(id) { $0.rect = CGRect(x: 0.9, y: 0.9, width: 0.5, height: 0.5) }
-            let r = model.project.masks[0].rect
+            let r = model.project.masks.first { $0.id == id }?.rect ?? .zero
             check("maskClamped", r.maxX <= 1.0001 && r.maxY <= 1.0001, "\(r)")
         }
         if model.project.hasCameraVideo {
+            let layoutsBefore = model.project.layouts.count
             model.addLayout(kind: .sideBySide)
-            check("addLayout", model.project.layouts.count == 1)
+            check("addLayout", model.project.layouts.count == layoutsBefore + 1)
         }
+        // Own captions: add at the playhead, retime, import SRT/VTT.
+        let captionsBefore = model.project.captions.count
+        model.seek(to: 1)
+        model.addCaption(text: "QA own caption")
+        let added = model.project.captions.first { $0.text == "QA own caption" }
+        check("addCaption", model.project.captions.count == captionsBefore + 1 && added != nil && model.project.style.showCaptions,
+              "start=\(added?.start ?? -1) end=\(added?.end ?? -1)")
+        if let added {
+            model.updateCaptionTiming(added.id, start: added.start + 0.5, end: added.start + 3)
+            let moved = model.project.captions.first { $0.id == added.id }
+            check("captionTiming", abs((moved?.start ?? 0) - (added.start + 0.5)) < 0.001 && abs((moved?.end ?? 0) - (added.start + 3)) < 0.001)
+            model.deleteCaption(added.id)
+        }
+        let srt = "1\r\n00:00:01,000 --> 00:00:02,500\r\n<i>Hello</i>\r\nthere\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\nSecond\r\n"
+        let vtt = "WEBVTT\n\nNOTE comment\n\n00:01.000 --> 00:02.000 align:start\n<v Matt>Hi</v>\n\nid2\n00:00:03.250 --> 00:00:05.000\nTwo\n"
+        let srtCues = (try? CaptionFiles.parse(srt)) ?? []
+        let vttCues = (try? CaptionFiles.parse(vtt)) ?? []
+        check("parseSRT", srtCues.count == 2 && srtCues[0].text == "Hello there" && abs(srtCues[0].end - 2.5) < 0.001,
+              srtCues.map { "\($0.start)-\($0.end) \($0.text)" }.joined(separator: "|"))
+        check("parseVTT", vttCues.count == 2 && vttCues[0].text == "Hi" && abs(vttCues[1].start - 3.25) < 0.001,
+              vttCues.map { "\($0.start)-\($0.end) \($0.text)" }.joined(separator: "|"))
+        let srtURL = FileManager.default.temporaryDirectory.appendingPathComponent("qa-import.srt")
+        try? srt.write(to: srtURL, atomically: true, encoding: .utf8)
+        let savedCaptions = model.project.captions
+        let count = (try? model.importCaptions(from: srtURL, replacing: true)) ?? 0
+        check("importCaptions", count == 2 && model.project.captions.count == 2, "count=\(count)")
+        model.mutate { $0.captions = savedCaptions }
+        try? FileManager.default.removeItem(at: srtURL)
         await settle()
         let waveformBins = model.waveform.count
         model.errorMessage = nil

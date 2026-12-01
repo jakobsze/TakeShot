@@ -9,6 +9,40 @@ import CoreImage
 @MainActor
 enum DebugHooks {
     static func runIfRequested() -> Bool {
+        // TAKESHOT_TEST_TRANSCRIBE=<project folder>: transcribe its audio, log the captions and quit.
+        if let path = ProcessInfo.processInfo.environment["TAKESHOT_TEST_TRANSCRIBE"] {
+            Task {
+                do {
+                    let folder = URL(fileURLWithPath: path)
+                    let captions = try await Transcriber.transcribe(project: try Project.load(from: folder), folder: folder)
+                    for c in captions { NSLog("TRANSCRIBETEST: %.2f-%.2f %@", c.start, c.end, c.text) }
+                    NSLog("TRANSCRIBETEST: done, \(captions.count) captions, \(captions.reduce(0) { $0 + ($1.words?.count ?? 0) }) words")
+                    exit(0)
+                } catch {
+                    NSLog("TRANSCRIBETEST: failed \(error)")
+                    exit(1)
+                }
+            }
+            return true
+        }
+        // TAKESHOT_TEST_MERGE="<take>|<take>…" TAKESHOT_TEST_MERGE_OUT=<new folder>: combine takes and quit.
+        if let list = ProcessInfo.processInfo.environment["TAKESHOT_TEST_MERGE"],
+           let out = ProcessInfo.processInfo.environment["TAKESHOT_TEST_MERGE_OUT"] {
+            Task {
+                do {
+                    let folders = list.split(separator: "|").map { URL(fileURLWithPath: String($0)) }
+                    let start = CACurrentMediaTime()
+                    let result = try await TakeMerger.merge(folders, into: URL(fileURLWithPath: out))
+                    let project = try Project.load(from: result)
+                    NSLog("MERGETEST: done in \(String(format: "%.1f", CACurrentMediaTime() - start)) s, duration \(project.duration), clips \(project.clips.count), camera \(project.hasCameraVideo), mic \(project.hasMicrophone)")
+                    exit(0)
+                } catch {
+                    NSLog("MERGETEST: failed \(error)")
+                    exit(1)
+                }
+            }
+            return true
+        }
         guard let path = ProcessInfo.processInfo.environment["TAKESHOT_RENDER_TEST"] else { return false }
         let folder = URL(fileURLWithPath: path)
         Task {
@@ -57,17 +91,21 @@ enum DebugHooks {
         let state = model.renderState
         NSLog("RENDERTEST: project v\(state.project.version) clips=\(state.project.clips.count) zooms=\(state.project.zoomRanges.count) duration=\(state.clipMap.outputDuration) recording=\(state.recordingSize) cursorShapes=\(state.cursorImages.count)")
 
-        let canvas = state.canvasSize(shortSide: 720)
-        let built = try await CompositionBuilder.build(state: state, box: RenderStateBox(state, highQuality: true), renderSize: canvas, fps: 30)
+        // TAKESHOT_RENDER_TEST_SHORT=<px> renders at another size; TAKESHOT_RENDER_TEST_PREVIEW=1
+        // uses the editor preview's quality mode (for timing preview sizes).
+        let shortSide = CGFloat(Double(env["TAKESHOT_RENDER_TEST_SHORT"] ?? "") ?? 720)
+        let canvas = state.canvasSize(shortSide: shortSide)
+        let built = try await CompositionBuilder.build(state: state, box: RenderStateBox(state, highQuality: env["TAKESHOT_RENDER_TEST_PREVIEW"] != "1"), renderSize: canvas, fps: 30)
         let generator = AVAssetImageGenerator(asset: built.composition)
         generator.videoComposition = built.videoComposition
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
         let out = folder.appendingPathComponent("render-test", isDirectory: true)
         try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
-        let fractions = [0.05, 0.25, 0.45, 0.65, 0.85]
-        for (i, f) in fractions.enumerated() {
-            let t = built.outputDuration * f
+        // TAKESHOT_RENDER_TEST_TIMES=10.5,31 renders those output times instead.
+        let times = env["TAKESHOT_RENDER_TEST_TIMES"].map { $0.split(separator: ",").compactMap { Double($0) } }
+            ?? [0.05, 0.25, 0.45, 0.65, 0.85].map { built.outputDuration * $0 }
+        for (i, t) in times.enumerated() {
             let start = CACurrentMediaTime()
             let image = try await generator.image(at: CMTime(seconds: t, preferredTimescale: 600)).image
             let ms = Int((CACurrentMediaTime() - start) * 1000)
@@ -79,6 +117,10 @@ enum DebugHooks {
             NSLog("RENDERTEST: frame \(i) t=\(t) \(image.width)x\(image.height) in \(ms)ms")
         }
 
+        if env["TAKESHOT_RENDER_TEST_NO_EXPORT"] == "1" {
+            NSLog("RENDERTEST: done (frames only)")
+            exit(0)
+        }
         var settings = state.project.export
         settings.resolution = .p1080
         settings.fps = 60

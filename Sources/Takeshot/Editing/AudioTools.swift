@@ -224,16 +224,32 @@ enum Transcriber {
         if recognizer.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }
         request.addsPunctuation = true
 
+        // On-device recognition hands back each utterance (speech between
+        // pauses) as its own result, and the final one holds only the last
+        // utterance, so every result is kept, keyed by where it starts.
         let segments: [SFTranscriptionSegment] = try await withCheckedThrowingContinuation { continuation in
             var finished = false
+            var utterances: [[SFTranscriptionSegment]] = []
+            func store(_ result: SFSpeechRecognitionResult) {
+                let segs = result.bestTranscription.segments
+                guard let first = segs.first else { return }
+                // A result starting where the last one did is a revision of it.
+                if let last = utterances.last?.first, first.timestamp <= last.timestamp + 0.05 {
+                    utterances[utterances.count - 1] = segs
+                } else {
+                    utterances.append(segs)
+                }
+            }
             recognizer.recognitionTask(with: request) { result, error in
                 guard !finished else { return }
-                if let result, result.isFinal {
+                if let result { store(result) }
+                if result?.isFinal == true {
                     finished = true
-                    continuation.resume(returning: result.bestTranscription.segments)
+                    continuation.resume(returning: utterances.flatMap { $0 })
                 } else if let error {
                     finished = true
-                    continuation.resume(throwing: error)
+                    // Ending with an error (e.g. trailing silence) after some speech still counts.
+                    if utterances.isEmpty { continuation.resume(throwing: error) } else { continuation.resume(returning: utterances.flatMap { $0 }) }
                 }
             }
         }
@@ -241,12 +257,14 @@ enum Transcriber {
         // Group words into short caption lines.
         var captions: [CaptionSegment] = []
         var words: [String] = []
+        var timed: [CaptionWord] = []
         var start = 0.0
         var end = 0.0
         func flush() {
             guard !words.isEmpty else { return }
-            captions.append(CaptionSegment(start: start + offset, end: end + offset + 0.25, text: words.joined(separator: " ")))
+            captions.append(CaptionSegment(start: start + offset, end: end + offset + 0.25, text: words.joined(separator: " "), words: timed))
             words = []
+            timed = []
         }
         for seg in segments {
             if words.isEmpty { start = seg.timestamp }
@@ -255,6 +273,7 @@ enum Transcriber {
                 start = seg.timestamp
             }
             words.append(seg.substring)
+            timed.append(CaptionWord(start: seg.timestamp + offset, end: seg.timestamp + seg.duration + offset, text: seg.substring))
             end = seg.timestamp + seg.duration
             if let last = seg.substring.last, ".?!".contains(last) { flush() }
         }

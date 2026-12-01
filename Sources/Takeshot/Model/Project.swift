@@ -36,6 +36,10 @@ struct ZoomRange: Codable, Identifiable, Equatable {
     var targetY: Double = 0.5
     var instant = false
     var disabled = false
+    /// Blur while zooming in/out, and while the camera pans, for this zoom
+    /// only (0...1). nil uses the project's defaults (`motionBlurZoom`, `motionBlurPan`).
+    var zoomBlur: Double?
+    var motionBlur: Double?
 
     var target: CGPoint { CGPoint(x: targetX, y: targetY) }
 }
@@ -88,6 +92,18 @@ struct LayoutRange: Codable, Identifiable, Equatable {
     var start: Double
     var end: Double
     var kind: LayoutKind = .cameraOnly
+    /// Camera only: how far the camera grows from its framed card (0) to the
+    /// whole video, edge to edge with no padding, frame or corners (1).
+    var cameraFill: Double = 0
+}
+
+/// Cursor size change for a span (multiplies the project's cursor size).
+/// Source time.
+struct CursorSizeRange: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var start: Double
+    var end: Double
+    var scale: Double = 2
 }
 
 struct CaptionSegment: Codable, Identifiable, Equatable {
@@ -95,21 +111,58 @@ struct CaptionSegment: Codable, Identifiable, Equatable {
     var start: Double
     var end: Double
     var text: String
+    /// Word timings from transcription (source time); nil for older projects.
+    var words: [CaptionWord]?
+}
+
+/// One transcribed word, in source time.
+struct CaptionWord: Codable, Identifiable, Equatable, Hashable {
+    var id = UUID()
+    var start: Double
+    var end: Double
+    var text: String
+
+    /// Hesitation sounds that "Remove filler words" cuts.
+    static let fillers: Set<String> = ["um", "umm", "uh", "uhh", "uhm", "erm", "er", "ah", "hmm", "hm", "mm", "eh"]
+    var isFiller: Bool {
+        Self.fillers.contains(text.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces)))
+    }
 }
 
 enum ExportFormat: String, Codable, CaseIterable {
-    case mp4, mov, gif
+    case mp4, mov, gif, apng
     var label: String { rawValue.uppercased() }
-    var fileExtension: String { rawValue }
+    var fileExtension: String { self == .apng ? "png" : rawValue }
+    /// GIF and animated PNG: image formats, no audio.
+    var isAnimatedImage: Bool { self == .gif || self == .apng }
 }
 
 enum ExportCodec: String, Codable, CaseIterable {
-    case h264, hevc, prores
+    // "prores" is ProRes 422; the raw value is kept for older projects.
+    case h264, hevc, prores, proresHQ, proresLT, prores4444
     var label: String {
         switch self {
         case .h264: return "H.264"
         case .hevc: return "HEVC (H.265)"
         case .prores: return "ProRes 422"
+        case .proresHQ: return "ProRes 422 HQ"
+        case .proresLT: return "ProRes 422 LT"
+        case .prores4444: return "ProRes 4444"
+        }
+    }
+    var isProRes: Bool { self != .h264 && self != .hevc }
+    /// Codecs that can keep a transparent background.
+    var supportsAlpha: Bool { self == .hevc || self == .prores4444 }
+}
+
+/// A subtitle file written next to the exported video.
+enum CaptionFileFormat: String, Codable, CaseIterable {
+    case none, srt, vtt
+    var label: String {
+        switch self {
+        case .none: return "None"
+        case .srt: return "SRT"
+        case .vtt: return "WebVTT"
         }
     }
 }
@@ -162,6 +215,23 @@ struct ExportSettings: Codable, Equatable {
     var quality: ExportQuality = .social
     var gifFps: Int = 15
     var gifMaxWidth: Int = 960
+    /// Error-diffusion dithering for GIF (smooth gradients instead of bands).
+    var gifDither = true
+    /// Encode H.264/HEVC in several passes. Off by default: on screen content single
+    /// pass undershoots the bitrate, while multi-pass meets it, so files get ~2× larger.
+    var multiPass = false
+    /// Uncompressed 16-bit PCM audio instead of AAC (MOV only).
+    var pcmAudio = false
+    /// Bring the whole mix to `loudnessTarget` (LUFS), peaks kept under -1 dBFS.
+    var normalizeLoudness = false
+    var loudnessTarget: Double = -16
+    /// Leave the background out (HEVC or ProRes 4444 in a MOV, or animated PNG).
+    var transparentBackground = false
+    var captionFile: CaptionFileFormat = .none
+
+    /// Whether the file is a QuickTime movie (.mov).
+    var writesMOV: Bool { format == .mov || codec.isProRes || (transparentBackground && !format.isAnimatedImage) }
+    var fileExtension: String { format.isAnimatedImage ? format.fileExtension : (writesMOV ? "mov" : "mp4") }
 }
 
 struct Project: Codable {
@@ -196,6 +266,7 @@ struct Project: Codable {
     var masks: [MaskRange] = []
     var layouts: [LayoutRange] = []
     var captions: [CaptionSegment] = []
+    var cursorSizes: [CursorSizeRange] = []
     var export = ExportSettings()
 
     var displayFrame: CGRect {

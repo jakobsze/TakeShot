@@ -1,6 +1,7 @@
 import Foundation
 import ScreenCaptureKit
 import AVFoundation
+import VideoToolbox
 
 enum CaptureSource {
     case display(SCDisplay)
@@ -83,8 +84,38 @@ final class ScreenCaptureEngine: NSObject {
         return (max(2, newWidth), max(2, newHeight))
     }
 
+    /// True when this Mac has a hardware HEVC encoder (all Apple Silicon Macs
+    /// and recent Intel Macs); otherwise screen recordings stay H.264.
+    static let hevcAvailable: Bool = VideoColor.hasHardwareEncoder(kCMVideoCodecType_HEVC)
+
     /// Windows to leave out of display/area captures: our own UI, and
     /// (optionally) Finder's desktop-icon layer.
+    /// What a display/area recording shows: the display minus Takeshot itself.
+    /// Excluding the whole app (not a list of its windows) also leaves out
+    /// windows that appear after recording starts, such as the recording
+    /// controls. Hiding desktop icons needs a window list instead (some Finder
+    /// windows, not the whole Finder), so that list is refreshed once the
+    /// recording controls are on screen (`refreshExclusions`).
+    private func displayFilter(_ display: SCDisplay, hideDesktopIcons: Bool) async -> SCContentFilter {
+        if !hideDesktopIcons,
+           let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
+           let ownApp = content.applications.first(where: { $0.bundleIdentifier == Bundle.main.bundleIdentifier }) {
+            return SCContentFilter(display: display, excludingApplications: [ownApp], exceptingWindows: [])
+        }
+        return SCContentFilter(display: display, excludingWindows: await excludedWindows(hideDesktopIcons: hideDesktopIcons))
+    }
+
+    private var filterDisplay: SCDisplay?
+    private var filterHidesDesktopIcons = false
+
+    /// Re-applies the exclusions, picking up Takeshot windows opened since the
+    /// recording started. Window recordings only ever show their one window.
+    func refreshExclusions() async {
+        guard let display = filterDisplay, let stream else { return }
+        let filter = await displayFilter(display, hideDesktopIcons: filterHidesDesktopIcons)
+        try? await stream.updateContentFilter(filter)
+    }
+
     private func excludedWindows(hideDesktopIcons: Bool) async -> [SCWindow] {
         guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { return [] }
         let ownBundleID = Bundle.main.bundleIdentifier
@@ -98,7 +129,12 @@ final class ScreenCaptureEngine: NSObject {
 
     func start(source: CaptureSource, config recording: RecordingConfiguration, outputURL: URL) async throws {
         self.outputURL = outputURL
-        let maxDimension = recording.highQuality ? 3840 : 2560
+        // High quality records HEVC at the display's native resolution (up to
+        // 6K): Apple Silicon has a hardware HEVC encoder that handles it, and
+        // zooms then show real detail instead of an upscaled 4K image. Standard
+        // quality stays H.264 at 2560 px for smaller files and older Macs.
+        let useHEVC = recording.highQuality && Self.hevcAvailable
+        let maxDimension = useHEVC ? 6144 : (recording.highQuality ? 3840 : 2560)
         let fps = max(15, min(60, recording.fps))
         frameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         lastAppendedVideoPTS = .invalid
@@ -110,14 +146,18 @@ final class ScreenCaptureEngine: NSObject {
         var areaSourceRect: CGRect?
         switch source {
         case .display(let display):
-            filter = SCContentFilter(display: display, excludingWindows: await excludedWindows(hideDesktopIcons: recording.hideDesktopIcons))
+            filter = await displayFilter(display, hideDesktopIcons: recording.hideDesktopIcons)
+            filterDisplay = display
+            filterHidesDesktopIcons = recording.hideDesktopIcons
             (pixelWidth, pixelHeight) = Self.cappedSize(width: display.width * 2, height: display.height * 2, maxDimension: maxDimension)
         case .window(let window):
             filter = SCContentFilter(desktopIndependentWindow: window)
             (pixelWidth, pixelHeight) = Self.cappedSize(width: max(2, Int(window.frame.width) * 2), height: max(2, Int(window.frame.height) * 2), maxDimension: maxDimension)
         case .area(let display, let rect):
             guard #available(macOS 14.0, *) else { throw EngineError.areaCaptureRequiresNewerMacOS }
-            filter = SCContentFilter(display: display, excludingWindows: await excludedWindows(hideDesktopIcons: recording.hideDesktopIcons))
+            filter = await displayFilter(display, hideDesktopIcons: recording.hideDesktopIcons)
+            filterDisplay = display
+            filterHidesDesktopIcons = recording.hideDesktopIcons
             (pixelWidth, pixelHeight) = Self.cappedSize(width: max(2, Int(rect.width) * 2), height: max(2, Int(rect.height) * 2), maxDimension: maxDimension)
             areaSourceRect = rect
         }
@@ -128,7 +168,11 @@ final class ScreenCaptureEngine: NSObject {
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         config.showsCursor = false
         config.pixelFormat = kCVPixelFormatType_32BGRA
-        config.queueDepth = 8
+        // A 5K BGRA frame is ~59 MB; a shorter queue keeps memory in check.
+        config.queueDepth = max(pixelWidth, pixelHeight) > 3840 ? 5 : 8
+        // Capture in sRGB and tag the file (Rec. 709 primaries match sRGB), so
+        // Display P3 screens don't shift colour once the video is played elsewhere.
+        config.colorSpaceName = CGColorSpace.sRGB
         config.capturesAudio = recording.systemAudioEnabled
         config.excludesCurrentProcessAudio = true
         if let areaSourceRect, #available(macOS 14.0, *) {
@@ -136,18 +180,24 @@ final class ScreenCaptureEngine: NSObject {
         }
 
         let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
-        let bitsPerPixel = recording.highQuality ? 0.2 : 0.12
+        // Write a movie fragment every few seconds: if the app crashes or the
+        // Mac sleeps mid-take, the file stays readable up to the last fragment.
+        writer.movieFragmentInterval = CMTime(seconds: 5, preferredTimescale: 600)
+        // Bits per pixel per frame; HEVC needs ~40% fewer bits for the same quality.
+        let bitsPerPixel = useHEVC ? 0.12 : (recording.highQuality ? 0.2 : 0.12)
         let bitrate = Int(Double(pixelWidth * pixelHeight * min(fps, 60)) * bitsPerPixel)
+        var compression: [String: Any] = [
+            AVVideoAverageBitRateKey: max(8_000_000, min(bitrate, useHEVC ? 240_000_000 : 160_000_000)),
+            AVVideoExpectedSourceFrameRateKey: fps,
+            AVVideoMaxKeyFrameIntervalKey: fps * 2,
+        ]
+        compression[AVVideoProfileLevelKey] = useHEVC ? (kVTProfileLevel_HEVC_Main_AutoLevel as String) : AVVideoProfileLevelH264HighAutoLevel
         let videoSettings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoCodecKey: useHEVC ? AVVideoCodecType.hevc : AVVideoCodecType.h264,
             AVVideoWidthKey: pixelWidth,
             AVVideoHeightKey: pixelHeight,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: max(8_000_000, min(bitrate, 80_000_000)),
-                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
-                AVVideoExpectedSourceFrameRateKey: fps,
-                AVVideoMaxKeyFrameIntervalKey: fps * 2,
-            ],
+            AVVideoColorPropertiesKey: VideoColor.rec709,
+            AVVideoCompressionPropertiesKey: compression,
         ]
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         input.expectsMediaDataInRealTime = true

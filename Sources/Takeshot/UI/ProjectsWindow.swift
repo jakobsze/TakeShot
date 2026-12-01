@@ -14,9 +14,19 @@ struct ProjectSummary: Identifiable, Hashable {
 final class ProjectLibrary: ObservableObject {
     @Published private(set) var projects: [ProjectSummary] = []
     @Published var search = ""
+    /// Unfinished takes already tried once this launch (see `ProjectRecovery`).
+    private static var recoveryTried: Set<URL> = []
 
     func reload() {
         let root = AppSettings.shared.projectsFolder
+        let unfinished = ProjectRecovery.candidates(in: root).filter { !Self.recoveryTried.contains($0) }
+        if !unfinished.isEmpty {
+            Self.recoveryTried.formUnion(unfinished)
+            Task {
+                for folder in unfinished { await ProjectRecovery.recover(folder: folder) }
+                reload()
+            }
+        }
         let folders = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
         projects = folders.compactMap { folder in
             guard FileManager.default.fileExists(atPath: folder.appendingPathComponent(Project.fileName).path),
@@ -79,6 +89,7 @@ struct ProjectsWindow: View {
     @State private var renameDraft = ""
     @State private var trashing: ProjectSummary?
     @State private var showSupportBanner = Support.isBannerVisible
+    @State private var showCombine = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -117,12 +128,20 @@ struct ProjectsWindow: View {
                 } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                     .help("Refresh")
                 Button {
+                    showCombine = true
+                } label: { Label("Combine", systemImage: "rectangle.stack.badge.plus") }
+                    .help("Combine several recordings (takes) into one project")
+                    .disabled(library.projects.count < 2)
+                Button {
                     NSWorkspace.shared.open(AppSettings.shared.projectsFolder)
                 } label: { Label("Show in Finder", systemImage: "folder") }
                     .help("Open the recordings folder in Finder")
             }
         }
         .onAppear { library.reload() }
+        .sheet(isPresented: $showCombine) {
+            CombineTakesSheet(library: library, isPresented: $showCombine) { folder in openWindow(value: folder) }
+        }
         .alert("Rename recording", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $renameDraft)
             Button("Rename") {
@@ -152,9 +171,80 @@ struct ProjectsWindow: View {
                     renaming = project
                 }
                 Button("Duplicate") { library.duplicate(project) }
+                Button("Combine with Other Recordings…") { showCombine = true }
                 Divider()
                 Button("Move to Trash", role: .destructive) { trashing = project }
             }
+    }
+}
+
+/// Picks recordings (in order) to join into a new project (`TakeMerger`).
+private struct CombineTakesSheet: View {
+    @ObservedObject var library: ProjectLibrary
+    @Binding var isPresented: Bool
+    let open: (URL) -> Void
+    @State private var chosen: [URL] = []
+    @State private var working = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Combine recordings").font(.title2.weight(.semibold))
+            Text("Pick takes in the order they should play. They are joined into a new recording; the originals stay as they are. Takes must have the same size.")
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            List(library.projects) { project in
+                let index = chosen.firstIndex(of: project.folder)
+                Button {
+                    if let index { chosen.remove(at: index) } else { chosen.append(project.folder) }
+                } label: {
+                    HStack {
+                        Image(systemName: index.map { "\($0 + 1).circle.fill" } ?? "circle")
+                            .foregroundStyle(index == nil ? Color.secondary : Color.accentColor)
+                        Text(project.name).lineLimit(1)
+                        Spacer()
+                        Text(formatTime(project.duration, tenths: false)).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .frame(height: 280)
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            }
+            HStack {
+                if working { ProgressView().controlSize(.small); Text("Combining…").foregroundStyle(.secondary) }
+                Spacer()
+                Button("Cancel") { isPresented = false }.keyboardShortcut(.cancelAction).disabled(working)
+                Button("Combine \(chosen.count) Recordings") { combine() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(chosen.count < 2 || working)
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
+    }
+
+    private func combine() {
+        working = true
+        error = nil
+        let folders = chosen
+        let destination = ProjectPaths.newProjectFolder()
+        Task {
+            do {
+                let result = try await TakeMerger.merge(folders, into: destination)
+                working = false
+                library.reload()
+                isPresented = false
+                open(result)
+            } catch {
+                try? FileManager.default.removeItem(at: destination)
+                working = false
+                self.error = error.localizedDescription
+            }
+        }
     }
 }
 
@@ -177,10 +267,10 @@ private struct ProjectCard: View {
                 Text(formatTime(project.duration, tenths: false))
                     .font(.caption.monospacedDigit())
                     .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(.ultraThinMaterial, in: Capsule())
+                    .background(.ultraThinMaterial, in: Capsule(style: .continuous))
                     .padding(6)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             Text(project.name).font(.callout.weight(.medium)).lineLimit(1)
             Text(project.date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
         }
@@ -201,6 +291,8 @@ struct SettingsView: View {
                 .tabItem { Label("New Projects", systemImage: "doc.badge.plus") }
             ShortcutsSettingsTab()
                 .tabItem { Label("Shortcuts", systemImage: "keyboard") }
+            AccountsSettingsTab()
+                .tabItem { Label("Accounts", systemImage: "person.crop.circle") }
         }
         .frame(width: 540)
     }
@@ -292,7 +384,7 @@ private struct NewProjectSettingsTab: View {
                     Text("Built-in defaults").tag("")
                     ForEach(presets, id: \.self) { Text($0).tag($0) }
                 }
-                Toggle("Otherwise reuse the last edited project’s style", isOn: $settings.useLastStyleForNewProjects)
+                Toggle("Otherwise start with my last used settings", isOn: $settings.useLastStyleForNewProjects)
             } footer: {
                 Text("Save presets from the Presets menu in the editor toolbar.").font(.caption).foregroundStyle(.secondary)
             }
@@ -320,8 +412,64 @@ private struct ShortcutsSettingsTab: View {
                 LabeledContent("Undo / redo") { Text("⌘Z  ⇧⌘Z").monospaced() }
                 LabeledContent("Export") { Text("⌘E").monospaced() }
             }
+            Section("Automation") {
+                Text("Open these links from Shortcuts (Open URLs), a launcher or Terminal (open takeshot://record):")
+                    .font(.callout).foregroundStyle(.secondary)
+                ForEach([("takeshot://record", "Start recording (?source=display, window or area)"),
+                         ("takeshot://stop", "Stop and save"),
+                         ("takeshot://toggle", "Start or stop"),
+                         ("takeshot://pause  ·  resume  ·  cancel", "Pause, resume or discard"),
+                         ("takeshot://recordings", "Show the Recordings window"),
+                         ("takeshot://open-last", "Open the newest recording"),
+                         ("takeshot://open-folder", "Open the recordings folder")], id: \.0) { link, what in
+                    LabeledContent(what) { Text(link).monospaced().textSelection(.enabled) }
+                }
+            }
         }
         .formStyle(.grouped)
         .frame(height: 440)
+    }
+}
+
+/// Cloud accounts used by "Upload and copy link" after export.
+private struct AccountsSettingsTab: View {
+    @State private var refresh = 0
+    @State private var error: String?
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(CloudService.allCases) { service in
+                    LabeledContent {
+                        if !service.isConfigured {
+                            Text("Not set up in this build").foregroundStyle(.secondary)
+                        } else if service.isSignedIn {
+                            Button("Sign Out") { CloudAuth.shared.signOut(service); refresh += 1 }
+                        } else {
+                            Button("Sign In…") {
+                                Task {
+                                    do { try await CloudAuth.shared.signIn(service) } catch CloudError.cancelled {} catch { self.error = error.localizedDescription }
+                                    refresh += 1
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(service.label, systemImage: service.icon)
+                    }
+                }
+                .id(refresh)
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Videos go to your own account. Sign-in is kept in your Keychain. Google Drive and Dropbox links can be opened by anyone who has them.")
+                    Link("Privacy policy", destination: URL(string: "https://takeshot.co/privacy.html")!)
+                }
+                .font(.caption).foregroundStyle(.secondary)
+            }
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            }
+        }
+        .formStyle(.grouped)
+        .frame(height: 300)
     }
 }

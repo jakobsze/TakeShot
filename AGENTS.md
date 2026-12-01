@@ -13,8 +13,15 @@ zooms, smooth cursor, camera bubble, backgrounds, captions.
 It is written from scratch in Swift: SwiftUI, ScreenCaptureKit, AVFoundation, Core Image and Vision.
 All code and assets are original; the only third-party code is Sparkle (MIT), whose license must
 ship in the bundle (`Contents/Resources/Sparkle-LICENSE.txt`, copied by the Makefile and `release.sh`). Never copy code, assets, names or default values from any other
-product, and don't name other products in the app, code, docs or commit messages. Wallpapers are
-read at runtime from `/System/Library/Desktop Pictures`, and music is chosen by the user.
+product, and don't name other products in the app, code, docs or commit messages. Takeshot's own
+wallpaper packs (supplied by Matt) live in `Resources/Wallpapers/<pack>/` (glow-cascade, liquid-states, nebulous-hues,
+translucent-layers, mesh-gradients) as 2400 px HEIC files with
+240 px thumbnails in `.thumbnails/`; the Makefile and `release.sh` copy the folder into the bundle, and
+`Wallpaper.packs` lists them in tab order. The macOS tab reads `/System/Library/Desktop Pictures` at
+runtime. Music is chosen by the user.
+On macOS 26+/27 most system wallpapers are `.madesktop` pointers whose full image isn't on disk;
+only image files of at least 1920 px are offered (`Wallpaper.all`); never fall back to the
+`.thumbnails` (~356 px, visibly blurred).
 
 - Goal: a polished recorder that is local only and free.
 - Platform: macOS 13+ (developed on macOS 15, Apple Silicon). Swift 5 language mode, SwiftPM.
@@ -27,8 +34,8 @@ read at runtime from `/System/Library/Desktop Pictures`, and music is chosen by 
 - The repository is `~/Desktop/takeshot`. Its git history was restarted at version 0.3.0, so
   `CHANGELOG.md` is the record of everything before that.
 
-## Current state (version 0.4.0)
-- **Version:** 0.4.0 (first public release), installed at `/Applications/Takeshot.app`. Recordings live in
+## Current state (version 0.4.1)
+- **Version:** 0.4.1 (0.4.0 was the first public release), installed at `/Applications/Takeshot.app`. Recordings live in
   `~/Movies/Takeshot`.
 - **Works and tested:**
   - recording: displays, windows, areas, camera, mic, system audio, pause/resume
@@ -61,26 +68,38 @@ make run       # app + launch from dist/
 
 ## Architecture
 ```
-Capture/      RecordingSession orchestrates:
-              ScreenCaptureEngine (SCStream → AVAssetWriter screen.mov [+ system audio])
+Capture/      RecordingSession orchestrates (+ a 10 s checkpoint: events.json, recording-draft.json):
+              ScreenCaptureEngine (SCStream → AVAssetWriter screen.mov [+ system audio];
+                                   HEVC at native resolution when a hardware encoder exists)
               WebcamCaptureEngine (one AVCaptureSession for preview + data outputs →
                                    separate writers webcam.mov and mic.m4a)
               InputEventRecorder (CGEventTap: mouse taps; keys in a separate tap) → events.json
               CursorShapeRecorder (NSCursor.currentSystem @30 Hz) → cursors.json + cursors/*.png
-Model/        Project (v2 JSON), StyleConfig (all style options, presets), InputEvent, ClipMap
+Model/        Project (v2 JSON), StyleConfig (all style options, presets), InputEvent, ClipMap,
+              ProjectRecovery (rebuilds project.json of a take that never finished saving),
+              BrandKit/BrandStore (saved logo + title cards, Application Support/Takeshot/Brands)
 Compositing/  MotionTracks (spring-simulated CursorTrack & ViewportTrack, KeystrokeTrack, precomputed)
               FrameGeometry (layout maths shared with UI), RenderAssets (wallpapers, cursors, text)
               FrameRenderer (Core Image: draws one frame), StudioCompositor (AVVideoCompositing)
+              DeviceChrome (laptop / display / phone frames drawn around the screen card)
               CompositionBuilder (AVMutableComposition: clips, speed, music, click sounds, audio mix)
 Editing/      EditorModel (document + undo/redo + AVPlayer preview + all edit ops),
-              AudioTools (waveform, silences, mic enhancement, Speech captions), AutoZoomGenerator
-Export/       VideoExporter (reader/writer for MP4/MOV, ImageIO for GIF), ExportJob
+              AudioTools (waveform, silences, mic enhancement, Speech captions + word timings),
+              AutoZoomGenerator, TakeMerger (combine takes into a new project, passthrough),
+              AIAssistant (summary / chapters / guide with FoundationModels, on device)
+Export/       VideoExporter (reader/writer for MP4/MOV, GIF, APNG), ExportJob, VideoColor (Rec. 709
+              tags, hardware-encoder check), GIFEncoder (own palette + dithering + LZW),
+              Loudness (BS.1770 measurement + gain), CaptionFiles (SRT/VTT)
+Upload/       CloudUpload (Google Drive, Dropbox: OAuth PKCE sign-in, Keychain tokens,
+              upload jobs, share link)
 UI/           NativeStyle (materials/Liquid Glass, settings opener, TrackColor),
               RecordControlBar (the pill + RecorderViewModel), EditorWindow, TimelineView,
               InspectorViews, ExportSheet, ProjectsWindow (+ SettingsView), RecordingOverlays
-              (countdown, recording widget, camera preview, global hotkeys), AreaSelectionOverlay
+              (countdown, recording widget, camera preview, global hotkeys), AreaSelectionOverlay,
+              TranscriptView (cut by editing the transcript), AIResultView
 App/          TakeshotApp (AppDelegate, status item, scenes), AppSettings + PresetStore,
-              DebugHooks (TAKESHOT_RENDER_TEST), TestHarness (TAKESHOT_QA)
+              DebugHooks (TAKESHOT_RENDER_TEST, TAKESHOT_TEST_MERGE, TAKESHOT_TEST_TRANSCRIBE), TestHarness (TAKESHOT_QA),
+              URLCommands (takeshot:// automation links)
 ```
 **Key principle:** preview and export use the *same* pipeline (CompositionBuilder → StudioCompositor
 → FrameRenderer). If the preview looks right, the export will too. Don't add a separate render path.
@@ -99,7 +118,11 @@ App/          TakeshotApp (AppDelegate, status item, scenes), AppSettings + Pres
 
 ### Project folder (v2)
 `project.json`, `screen.mov`, `webcam.mov`?, `mic.m4a`?, `events.json`, `cursors.json`, `cursors/`,
-`mic-enhanced.m4a`? (generated), `thumbnail.jpg` (generated).
+`mic-enhanced.m4a`? (generated), `thumbnail.jpg` (generated), `recording-draft.json` (only while
+recording; deleted after a successful save).
+- Screen, camera and mic writers use 5 s movie fragments, so a crash or power loss mid-take
+  leaves playable files. On launch `ProjectLibrary.reload` runs `ProjectRecovery` once per folder:
+  a folder with a draft and media but no project.json gets one rebuilt.
 - v1 projects (zoomKeyframes, mic inside webcam.mov) are migrated in memory on load.
 - `Project.micSource` resolves where the mic audio lives, for both v1 and v2.
 
@@ -110,16 +133,26 @@ App/          TakeshotApp (AppDelegate, status item, scenes), AppSettings + Pres
   `TAKESHOT_QA=<folder> TAKESHOT_QA_PARTS=options,audio,export,edits [TAKESHOT_QA_CAPTIONS=1] [TAKESHOT_QA_MIC_ONLY=1] …/Takeshot`
   - Options: each style option must change the rendered pixels (≥3 changed pixels at 320×180).
   - Audio: the RMS of the mixed audio moves in the expected direction.
-  - Export: an 11-case matrix checked for size, codec, fps, duration and audio, plus cancel.
+  - Export: a ~25-case matrix (H.264/HEVC, ProRes 422/HQ/LT/4444, PCM, alpha, GIF with and
+    without dither, APNG, multi-pass, loudness) checked for size, codec, fps, duration, audio,
+    alpha corners and LUFS, plus caption files and cancel.
   - Captions need Speech permission. Run that part via `open` and feed it `say`-generated speech.
 - **Real recording self-test.** It moves the mouse, pauses and resumes, then stops:
   `open -n -W --env TAKESHOT_AUTO_RECORD_TEST=1 --env TAKESHOT_TEST_QUIT=1 --env TAKESHOT_TEST_SOURCE=display|window|area --env TAKESHOT_TEST_DISPLAY=0 --env TAKESHOT_TEST_CAMERA_NAME=MacBook --env TAKESHOT_TEST_MIC_NAME=MacBook --env TAKESHOT_TEST_SYSAUDIO=1 --env TAKESHOT_TEST_KEYS=1 dist/Takeshot.app`
   Then inspect the new folder: durations of screen/webcam/mic should agree, offsets should be small,
   and mic peak > 0.
-- Other dev hooks: `TAKESHOT_AUTO_OPEN_EDITOR=1` (+ `TAKESHOT_AUTO_OPEN_EDITOR_PATH`), `TAKESHOT_EDITOR_TAB=camera`,
-  `TAKESHOT_OPEN_WINDOW=projects|settings`, `TAKESHOT_AUTO_EXPORT=1`,
+- Transcribe a project's audio headlessly (logs `TRANSCRIBETEST:` lines): `open -n -W --env TAKESHOT_TEST_TRANSCRIBE=<copy> --stderr <log> dist/Takeshot.app`.
+  Speech returns one result per utterance; keep them all, the final one holds only the last.
+- Combine takes headlessly: `TAKESHOT_TEST_MERGE="<take>|<take>" TAKESHOT_TEST_MERGE_OUT=<new folder> …/Takeshot`.
+- Automation links: `open "takeshot://recordings"` (see "Automation" below).
+- Other dev hooks: `TAKESHOT_AUTO_OPEN_EDITOR=1` (+ `TAKESHOT_AUTO_OPEN_EDITOR_PATH`), `TAKESHOT_EDITOR_TAB=camera|brand|captions|cursor|frame…`,
+  `TAKESHOT_OPEN_WINDOW=projects|settings`, `TAKESHOT_AUTO_EXPORT=1`, `TAKESHOT_TEST_HOVER=<s>` (timeline hover preview),
   `TAKESHOT_TEST_DOCK_GUIDES=left:start` (shows the pill's drag guides with that target),
   `TAKESHOT_TEST_DRAG=fromX,fromY,toX,toY` (posts a real mouse drag; needs Accessibility).
+- Render test extras: `TAKESHOT_RENDER_TEST_SHORT=<px>` (canvas short side),
+  `TAKESHOT_RENDER_TEST_PREVIEW=1` (preview scaling mode), `TAKESHOT_RENDER_TEST_NO_EXPORT=1`.
+- Editor preview size comes from `AppSettings.previewQuality` (default 1440p, menu in the playback
+  bar); export always renders full quality.
 - The pill is dragged by the app itself, not AppKit (`installBarDragTracking`); don't turn
   `isMovableByWindowBackground` back on, or snapping becomes late or gets undone.
 - Screenshot only our own windows: get the window ID via CGWindowList, then `screencapture -l <id>`.
@@ -152,11 +185,74 @@ App/          TakeshotApp (AppDelegate, status item, scenes), AppSettings + Pres
   empty ranges, as `CompositionBuilder` does.
 - Read export audio with its own `AVAssetReader`, separate from the custom-compositor video output.
 - ScreenCaptureKit sends no frames while the screen is static. Don't infer time from frame gaps.
+- Slider values are editable `ValueField`s. A focused text field swallows Space and the arrow keys
+  (`EditorKeyMonitor` skips `NSText` first responders), so the editor clears focus on open and
+  fields release it on Return.
+- Zooms: with `style.zoomWholeScene` (default on) the renderer zooms the whole scene by enlarging
+  the layout (`FrameGeometry(zooming:)`) and the background, never by upscaling the finished frame.
+  Camera, shortcuts and captions stay fixed overlays.
+- Display/area recordings exclude the whole Takeshot app from capture. A window-list filter is a
+  snapshot and misses windows opened later (the recording control was recorded that way); after
+  showing new UI during a recording, call `RecordingSession.refreshExclusions()`.
+- Video backgrounds are a muted, looped composition track (`backgroundTrackID`) rendered per
+  frame; other backgrounds are cached stills. The user's background library is `BackgroundLibrary`.
+- Never republish `project`/`renderState` during a control's mouse tracking (it makes the grouped
+  form flicker on macOS 27). Sliders use live edits (`setLiveEditing`); copy that pattern for other
+  drag controls. Dev hooks: `TAKESHOT_TEST_SLIDER_DRAG=x,y,dx`, `TAKESHOT_TEST_BLUR_CYCLE=1` (both need
+  `TAKESHOT_TEST_COLOR_CYCLE=1`).
+- The inspector is a fixed 400 pt and its grouped `Form` widens all rows if any control asks for more
+  width than it has (and stays wide). Keep wide controls compressible (`frame(minWidth: 0)`), segmented
+  pickers with many labels as a drawn `TabStrip` (system segmented controls resize themselves on
+  macOS 27), and images sized by a shape, not their pixels.
+- Don't put `LazyVGrid`/`LazyVStack` inside the inspector's grouped `Form`: their lazy height
+  makes the panel jump on every change. Use `SwatchGrid` (fixed rows).
+- Timeline hover previews a frame without moving the playhead (`EditorModel.hoverTime`); anything that
+  re-seeks the paused player must use `hoverTime ?? playhead`, and play must seek back to the playhead.
+- Timeline drags never edit the project per mouse move: show a live preview (`liveRanges`/`liveTrim`)
+  and commit once on release (`finishDrag`). Measure drags in the "timeline" coordinate space.
+- Rounded corners are always continuous (Apple style): `style: .continuous` in SwiftUI, and
+  `ContinuousCorners.path` / `.mask(rect:radius:)` for Core Graphics and rendered frames. Never use
+  `CIRoundedRectangleGenerator` or `CGPath(roundedRect:)`; circles stay circles.
+- On macOS 26+ toolbars wrap items in glass and hide text-only menu titles: use
+  `.sharedBackgroundVisibility(.hidden)` for custom-shaped items and icon + title labels for menus.
 - SwiftUI `keyboardShortcut` with no modifiers steals keys from text fields. The editor uses
   `EditorKeyMonitor` for Space, Delete and the arrow keys.
 - `@StateObject` init can run several times per window, so editor models are cached per folder
   (`ProjectLoader`).
 - Motion blur uses a half-frame shutter. Earlier, stronger values smeared whole zoom transitions.
+- Scenes have `.handlesExternalEvents(matching: [])`: without it SwiftUI opens a second control bar
+  for every incoming `takeshot://` link. Links are handled in `AppDelegate.application(_:open:)`.
+- Multi-pass export is off by default: on screen content a single pass undershoots the bitrate
+  and multi-pass meets it, so files get ~2–4× larger (QA logs both sizes).
+- Loudness normalisation caps gain at 20× (+26 dB) and keeps peaks under -1 dBFS, so a very quiet
+  mic may stay below the target.
+- `FoundationModels` is weak-linked (Package.swift) so the app still launches before macOS 26.
+
+## Recording, export and sharing features (0.4.1)
+- **Capture:** HEVC at native resolution (up to 6144 px) when `VideoColor.hasHardwareEncoder`,
+  else H.264 (3840/2560 px). Bitrate caps 240 Mbps HEVC / 160 Mbps H.264. sRGB capture and Rec. 709
+  tags on every writer.
+- **Export:** fast-start MP4, Rec. 709 tags, ProRes 422/HQ/LT/4444, PCM audio (MOV), transparent
+  background (ProRes 4444 or HEVC with alpha), GIF with our own encoder (dither on/off), APNG,
+  loudness normalisation (-14/-16/-23 LUFS), SRT/VTT caption files next to the video, copy the
+  exported file to the clipboard (`AppSettings.copyExportToClipboard`).
+- **Captions:** generated (Speech, with word timings) or your own (`addCaption`, typed text, timed
+  by dragging on the timeline, or imported with `importCaptions` from SRT/VTT).
+- **Editing:** cut by editing the transcript and remove filler words (word timings come from
+  Speech; older captions without words have to be generated again), cursor size per range
+  (`Project.cursorSizes`), dot and highlight cursor styles with a colour, device frames, Brand tab
+  (logo, intro/outro title cards that fade over the first/last seconds, saved brand kits), combine
+  takes (Recordings window: Combine button / context menu).
+- **AI (Captions tab):** summary, chapters and step-by-step guide from the transcript with Apple
+  Intelligence; chunked at 5000 characters. Shows why it is unavailable otherwise.
+- **Automation:** `takeshot://record[?source=display|window|area]`, `stop`, `toggle`, `pause`,
+  `resume`, `cancel`, `recordings`, `open-folder`, `open-last`. Shortcuts App Intents are not built:
+  SwiftPM doesn't run the App Intents metadata processor.
+- **Cloud upload (export sheet → Upload button renders to a temp file and uploads; after a normal export → "Upload and copy link"; Settings → Accounts):** Google Drive, Dropbox (YouTube was removed: ~6 uploads/day per app and private-only before Google's audit).
+  Needs `GoogleOAuthClientID` (an iOS-type Google OAuth client; redirect is the reversed client ID +
+  `:/oauth2redirect`) and `DropboxAppKey` (redirect `db-<key>://oauth`) in Info.plist; the Google one is set
+  (Matt's project `takeshot-514916`, Drive API, `drive.file` only; published to production, no Google review needed) and so is Dropbox (app "TakeshotApp", App folder, so files go to `Apps/TakeshotApp/`; development mode, production approval needed after 50 users). Never commit secrets; Vimeo isn't
+  built because its API needs a client secret.
 
 ## Releases and automatic updates (Sparkle)
 - `App/Updater.swift` wraps Sparkle. It only starts when Info.plist has both `SUFeedURL` and
@@ -182,6 +278,64 @@ App/          TakeshotApp (AppDelegate, status item, scenes), AppSettings + Pres
   and launch it with `TAKESHOT_CHECK_UPDATES=1`.
 - Builds: the Intel half uses `--scratch-path .build-intel`; sharing `.build` between
   architectures corrupts SwiftPM's build database.
+- **On every release, update the public changelog page `docs/changelog.html`:**
+  - Move the "In progress" card into a new "Released" article marked "Latest", and remove "Latest"
+    from the previous one.
+  - Bump the version in the footers of `docs/index.html`, `changelog.html` and `feedback.html`,
+    and the version list in the feedback form.
+  - The page has short, user-facing notes written from `CHANGELOG.md`, which stays local only.
+    Keep internal details out, and use versions, not dates.
+
+## Website (`docs/`, live at https://takeshot.co; `docs/` is not committed: it holds the paid OT Sono font files)
+- `index.html` is the landing page (v7: v6's sections in an OT Sono / dark-and-light bands /
+  orange-accent style). OT Sono is a paid font Matt holds a licence for; its files are in
+  `docs/assets/fonts/` (Regular, Medium, Semibold `.woff2`). The secondary pages still use Inter. `v1.html` to `v6.html` are earlier designs kept for comparison. The hero laptop is a photo (`assets/macbook.png`, 2574 × 1568). The live
+  screen `.display` sits on the photo's screen area, measured from Matt's white-screen copy of the
+  same image: left 5.905%, top 0.957%, width 88.228%, height 93.75%, corners 2.026% / 3.129%
+  (46 px). `changelog.html` holds release notes and plans. `feedback.html` is the feedback form. `assets/site.css` is the shared style for the secondary pages; the landing page keeps its
+  own inline copy of the same tokens.
+- Camera demo clip: `.cam-video` in `index.html` plays `assets/camera.mp4` (silent H.264; every
+  layout crops with `object-fit: cover`). "Remove background" swaps to the cut-out copy:
+  `data-src-cutout` (`camera-cutout.webm`, VP9 alpha) or, on Apple WebKit, `data-src-cutout-hevc`
+  (`camera-cutout.mov`, HEVC alpha). `scripts/landing-video/` remakes all three (see its README).
+  Empty `data-src` = the drawn person shows and nothing is requested.
+  The v7 build script is gone; edit `index.html` directly.
+- Feedback can't be uploaded from the static site. The form builds a report, then opens a
+  pre-filled GitHub issue on `jakobsze/TakeShot` or a `mailto:` to Matt's Gmail. The person
+  attaches screenshots or videos there. The page checks files against GitHub's 10 MB limit.
+- Figma: the landing pages are on the "Landing page (v6)" page (node 12:855) of the app's Figma file
+  (`L4T15owPmyb8BQa4MRUyew`): frame "Landing page — v6 (1440)" and, 200 px to its right, frame
+  "Landing page — v7 (1440)" (node 39:847). OT Sono is not available in Figma, so the v7 frame
+  uses Inter with letter spacing fitted so each line keeps the site's width. It is made of editable shapes and text,
+  with the MacBook, the card visuals and the demo stages as images. `scripts/landing-to-figma/` rebuilds it
+  (see its README); re-run it when the page changes.
+- `privacy.html` is the privacy policy (linked from every footer and from Settings → Accounts).
+  Keep it true when the app's network use changes (new upload service, telemetry, scopes), and
+  bump its "Last updated" date. Google's OAuth consent screen points at it.
+- Analytics: `assets/analytics.js` (loaded in every page's `<head>`) shows the cookie banner and
+  loads Google Analytics 4 only after Accept. `GA_ID` = `G-NH7B9JHBWK` (property "Takeshot
+  website" in Matt's "www.touchdesign.pl" GA account; retention 14 months, Google signals off,
+  as the privacy policy states). Emptying `GA_ID` turns everything off and hides "Cookie settings". New pages need the script tag and the footer
+  links.
+- Domain: **takeshot.co**, bought by Matt at Namecheap (account mattjak) on 1 Dec 2026 for $3.48
+  with the Black Friday code; Domain Privacy on, auto-renew on (about $38.48/yr at Namecheap).
+  Plan: transfer it to Cloudflare Registrar (about $30/yr at cost) once the 60-day transfer lock
+  ends, from about 30 Jan 2027. Nameservers: ns1–3.cyberfolks.pl (DNS zone lives in cyberfolks
+  DirectAdmin). Hosted on Matt's cyberfolks shared hosting "cyber_UP! v2.0" (account `touchdes`,
+  server s149.cyber-folks.pl, IP 195.78.67.17, DirectAdmin, with his other sites). Web root:
+  `domains/takeshot.co/public_html` = the live pages + `assets/` (no v1–v6), uploaded as a zip in
+  the DirectAdmin file manager and unpacked there. To update: zip `index.html changelog.html
+  feedback.html privacy.html google89a46b081ca8303a.html assets` from `docs/`, upload, "Rozpakuj". HTTPS: free Let's Encrypt
+  via DirectAdmin "auto_Keeper" (Certyfikaty SSL; untick mail.takeshot.co), then tick "Wymuś
+  przekierowanie strony na https". The app's privacy link (`ProjectsWindow.swift`), the GA4 web
+  stream ("Takeshot website") and privacy.html's Hosting section all point at takeshot.co /
+  cyber_Folks. Delete the upload zip from the web root after unpacking. Never delete
+  `google89a46b081ca8303a.html`: it keeps https://takeshot.co/ verified in Google Search Console
+  (needed for the Google sign-in app's authorised domain). No GitHub Pages: the old
+  `.github/workflows/pages.yml` was removed.
+- Preview: the `takeshot-landing` config in `~/Desktop/.claude/launch.json` serves a copy of
+  `docs/` from a session scratchpad, because the preview server can't read `~/Desktop`. Copy
+  `docs/` there again before previewing.
 
 ## Support / donations
 - `App/Support.swift`, built from the project's Figma designs:
@@ -193,19 +347,19 @@ App/          TakeshotApp (AppDelegate, status item, scenes), AppSettings + Pres
   - Both use an orange (#FF4800) button and the images in `Resources/Donation/`, which the
     Makefile and `release.sh` copy into the bundle. The system font stands in for the design's
     Inter.
-  - The yellow `CoffeeButton` is at the far right of the editor toolbar. Menus have a plain
+  - The yellow `CoffeeToolbarButton` (native prominent button, same shape as Export) is at the far
+    right of the editor toolbar. Menus have a plain
     "Buy Me a Coffee…" item.
   - The URL is Info.plist `DonateURL` = `https://buymeacoffee.com/touchdesign`.
 
 ## Open issues / ideas (not done)
-- **Planned:** an on/off toggle so the camera recording is not
-  zoomed in/out (the camera stays the same size when the screen zooms).
+- **Roadmap:** `TODO.md` (local only, in `.gitignore`) lists planned fixes, features and
+  strategic work in priority order. Move an item to the CHANGELOG when it ships.
+- **Cloud upload** works with Google Drive and Dropbox (keys set; the Google app is published, Dropbox is still in
+  development mode until 50 users, see "Recording, export and sharing features"). Vimeo is not built.
 - Distribution: releases are on GitHub (see "Releases and automatic updates"). Without a
   Developer ID certificate + notarization, other Macs need "Open Anyway" once (README explains).
   Releases are currently signed with an Apple Development certificate.
-- Device mockups (MacBook/iPhone frames), window-resize presets before recording, and cloud share
-  links are not built.
-- A recording that fails at stop leaves a project folder without `project.json`. The library ignores
-  it, but it should be cleaned up or recovered.
+- Window-resize presets before recording are not built.
 - Swift 6 strict-concurrency warnings remain (the package builds in Swift 5 mode). They are harmless
   for now.

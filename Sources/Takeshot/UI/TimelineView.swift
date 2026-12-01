@@ -5,7 +5,8 @@ import SwiftUI
 /// captions). Click empty zoom track to add a zoom; drag blocks to move;
 /// drag block edges to resize. Shift- or ⌘-click adds to the selection,
 /// dragging across empty space rubber-band selects, and dragging one of
-/// several selected blocks moves them together.
+/// several selected blocks moves them together. Hovering previews the frame
+/// under the mouse (the playhead stays put); clicking moves the playhead there.
 struct EditorTimeline: View {
     @ObservedObject var model: EditorModel
     /// 1 = whole edit fits the visible width.
@@ -16,6 +17,36 @@ struct EditorTimeline: View {
     @State private var groupOrigins: [EditorSelection: (start: Double, end: Double)] = [:]
     /// Rubber-band selection rectangle, in timeline coordinates.
     @State private var marquee: CGRect?
+    /// Live drag preview. Dragging only moves things on the timeline; the edit
+    /// is applied to the project once, on release. Applying it on every mouse
+    /// move re-ran the motion tracks (or rebuilt the whole player for trims)
+    /// dozens of times a second, which made dragging stutter.
+    @State private var liveRanges: [EditorSelection: (start: Double, end: Double)] = [:]
+    @State private var liveTrim: (id: UUID, start: Double, end: Double)?
+    @State private var pendingCommit: (() -> Void)?
+
+    /// Output/source time mapping for drawing: the project's clips, with a
+    /// clip being trimmed shown at its live edges.
+    private var displayMap: ClipMap {
+        guard let trim = liveTrim else { return model.project.clipMap }
+        var clips = model.project.clips
+        if let i = clips.firstIndex(where: { $0.id == trim.id }) {
+            clips[i].sourceStart = trim.start
+            clips[i].sourceEnd = trim.end
+        }
+        return ClipMap(clips: clips)
+    }
+
+    /// Ends any drag: applies the previewed edit once, then drops the preview.
+    private func finishDrag() {
+        let commit = pendingCommit
+        pendingCommit = nil
+        commit?()
+        liveRanges = [:]
+        liveTrim = nil
+        dragOrigin = nil
+        groupOrigins = [:]
+    }
 
     private let rulerHeight: CGFloat = 22
     private let clipHeight: CGFloat = 64
@@ -40,7 +71,7 @@ struct EditorTimeline: View {
             GeometryReader { geo in
                 ScrollViewReader { _ in
                     ScrollView(.horizontal, showsIndicators: true) {
-                        let width = max(geo.size.width, CGFloat(model.duration * pixelsPerSecond) + gutter * 2)
+                        let width = max(geo.size.width, CGFloat(displayMap.outputDuration * pixelsPerSecond) + gutter * 2)
                         ZStack(alignment: .topLeading) {
                             VStack(alignment: .leading, spacing: 4) {
                                 ruler(width: width)
@@ -60,11 +91,26 @@ struct EditorTimeline: View {
                                     .offset(x: marquee.minX, y: marquee.minY)
                                     .allowsHitTesting(false)
                             }
+                            hoverLine
                             playheadLine
                         }
                         .frame(width: width, alignment: .leading)
                         .contentShape(Rectangle())
                         .coordinateSpace(name: "timeline")
+                        .onContinuousHover(coordinateSpace: .local) { phase in
+                            switch phase {
+                            case .active(let p):
+                                // Not while a block is being dragged: the preview follows the edit then.
+                                guard marquee == nil, liveRanges.isEmpty, liveTrim == nil else { return }
+                                model.previewHover(at: time(atX: p.x))
+                            case .ended:
+                                model.previewHover(at: nil)
+                            }
+                        }
+                        .onTapGesture(coordinateSpace: .local) { p in
+                            model.pause()
+                            model.seek(to: time(atX: p.x))
+                        }
                         .gesture(DragGesture(minimumDistance: 6, coordinateSpace: .named("timeline"))
                             .onChanged { v in
                                 let rect = CGRect(x: min(v.startLocation.x, v.location.x), y: min(v.startLocation.y, v.location.y),
@@ -97,7 +143,7 @@ struct EditorTimeline: View {
         var result: [(EditorSelection, CGRect)] = []
         let spacing: CGFloat = 4
         var y = rulerHeight + spacing
-        for entry in model.renderState.clipMap.entries {
+        for entry in displayMap.entries {
             result.append((.clip(entry.clip.id), CGRect(x: x(entry.outputStart), y: y, width: x(entry.outputEnd) - x(entry.outputStart), height: clipHeight)))
         }
         y += clipHeight + spacing
@@ -118,7 +164,7 @@ struct EditorTimeline: View {
 
     private func x(_ outputTime: Double) -> CGFloat { gutter + CGFloat(outputTime * pixelsPerSecond) }
     private func time(atX x: CGFloat) -> Double { max(0, min(model.duration, Double(x - gutter) / pixelsPerSecond)) }
-    private func outX(source s: Double) -> CGFloat { x(model.renderState.clipMap.outputTimeClamped(atSource: s)) }
+    private func outX(source s: Double) -> CGFloat { x(displayMap.outputTimeClamped(atSource: s)) }
 
     // MARK: - Ruler & playhead
 
@@ -151,6 +197,26 @@ struct EditorTimeline: View {
         return candidates.first { $0 * pixelsPerSecond >= 14 } ?? 60
     }
 
+    /// Faint line at the hovered time, the frame the preview is showing.
+    @ViewBuilder private var hoverLine: some View {
+        if let t = model.hoverTime, !model.isPlaying, abs(t - model.playhead) > 0.001 {
+            ZStack(alignment: .top) {
+                Rectangle().fill(TrackColor.playhead.opacity(0.4)).frame(width: 1)
+                Text(formatTime(t, tenths: true))
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Capsule(style: .continuous).fill(TrackColor.playhead.opacity(0.85)))
+                    .fixedSize()
+                    .offset(y: 2)
+            }
+            .frame(width: 1)
+            .offset(x: x(t) - 0.5)
+            .allowsHitTesting(false)
+        }
+    }
+
     private var playheadLine: some View {
         let px = x(model.playhead)
         return ZStack(alignment: .top) {
@@ -174,7 +240,7 @@ struct EditorTimeline: View {
 
     private var clipsTrack: some View {
         ZStack(alignment: .topLeading) {
-            ForEach(model.renderState.clipMap.entries, id: \.clip.id) { entry in
+            ForEach(displayMap.entries, id: \.clip.id) { entry in
                 clipBlock(entry)
             }
         }
@@ -187,7 +253,7 @@ struct EditorTimeline: View {
         let selected = model.isSelected(.clip(clip.id))
         let speedColor: Color = clip.speed > 1.01 ? TrackColor.clipFast : (clip.speed < 0.99 ? TrackColor.clipSlow : TrackColor.clip)
         return ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: 7)
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .fill(speedColor.opacity(0.22))
             Canvas { ctx, size in
                 let mid = size.height / 2 + 6
@@ -211,25 +277,31 @@ struct EditorTimeline: View {
             .foregroundStyle(.primary.opacity(0.8))
             .padding(.horizontal, 7).padding(.top, 4)
             .lineLimit(1)
-            RoundedRectangle(cornerRadius: 7)
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .strokeBorder(selected ? Color.white : speedColor.opacity(0.7), lineWidth: selected ? 2 : 1)
             edgeHandle(alignment: .leading) { dx in
                 let origin = dragOrigin ?? (clip.sourceStart, clip.sourceEnd)
                 dragOrigin = origin
-                model.trimClip(clip.id, start: origin.start + Double(dx) / pixelsPerSecond * clip.speed)
+                guard let t = model.clampedTrim(clip.id, start: origin.start + Double(dx) / pixelsPerSecond * clip.speed) else { return }
+                liveTrim = (clip.id, t.start, t.end)
+                pendingCommit = { model.trimClip(clip.id, start: t.start) }
             }
             edgeHandle(alignment: .trailing) { dx in
                 let origin = dragOrigin ?? (clip.sourceStart, clip.sourceEnd)
                 dragOrigin = origin
-                model.trimClip(clip.id, end: origin.end + Double(dx) / pixelsPerSecond * clip.speed)
+                guard let t = model.clampedTrim(clip.id, end: origin.end + Double(dx) / pixelsPerSecond * clip.speed) else { return }
+                liveTrim = (clip.id, t.start, t.end)
+                pendingCommit = { model.trimClip(clip.id, end: t.end) }
             }
             .offset(x: w - 8)
         }
         .frame(width: w, height: clipHeight)
         .offset(x: x0)
         .contentShape(Rectangle())
-        .onTapGesture {
+        .onTapGesture(coordinateSpace: .named("timeline")) { p in
             model.select(.clip(clip.id), extend: extendSelection)
+            model.pause()
+            model.seek(to: time(atX: p.x))
         }
         .help("Segment: drag edges to trim, ⌘B to split, ⌫ to delete. Shift-click to select several.")
     }
@@ -238,21 +310,23 @@ struct EditorTimeline: View {
         Rectangle()
             .fill(Color.white.opacity(0.001))
             .frame(width: 8)
-            .overlay(Capsule().fill(Color.white.opacity(0.7)).frame(width: 3, height: 18))
+            .overlay(Capsule(style: .continuous).fill(Color.white.opacity(0.7)).frame(width: 3, height: 18))
             .frame(maxHeight: .infinity)
             .onHover { inside in
                 if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
             }
-            .gesture(DragGesture(minimumDistance: 1)
+            // Measured in timeline space: the block moves/resizes during the drag,
+            // and measuring in its own space fed that movement back into the drag.
+            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named("timeline"))
                 .onChanged { v in onDrag(v.translation.width) }
-                .onEnded { _ in dragOrigin = nil })
+                .onEnded { _ in finishDrag() })
     }
 
     // MARK: - Zooms
 
     private func zoomTrack(width: CGFloat) -> some View {
         ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: 6)
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(TrackColor.zoom.opacity(0.06))
                 .frame(width: width - gutter * 2 + 2)
                 .offset(x: gutter)
@@ -284,7 +358,7 @@ struct EditorTimeline: View {
 
     private var overlayTrack: some View {
         ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: 6).fill(TrackColor.mask.opacity(0.05))
+            RoundedRectangle(cornerRadius: 6, style: .continuous).fill(TrackColor.mask.opacity(0.05))
                 .offset(x: gutter)
                 .allowsHitTesting(false)
             ForEach(model.project.masks) { mask in
@@ -297,7 +371,7 @@ struct EditorTimeline: View {
 
     private var layoutTrack: some View {
         ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: 6).fill(TrackColor.layout.opacity(0.05))
+            RoundedRectangle(cornerRadius: 6, style: .continuous).fill(TrackColor.layout.opacity(0.05))
                 .offset(x: gutter)
                 .allowsHitTesting(false)
             ForEach(model.project.layouts) { layout in
@@ -311,36 +385,29 @@ struct EditorTimeline: View {
     private var captionTrack: some View {
         ZStack(alignment: .topLeading) {
             ForEach(model.project.captions) { caption in
-                let x0 = outX(source: caption.start), x1 = outX(source: caption.end)
-                Text(caption.text)
-                    .font(.system(size: 9))
-                    .lineLimit(1)
-                    .padding(.horizontal, 4)
-                    .frame(width: max(2, x1 - x0 - 1), height: captionHeight, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 4).fill(TrackColor.caption.opacity(model.isSelected(.caption(caption.id)) ? 0.6 : 0.28)))
-                    .offset(x: x0)
-                    .onTapGesture {
-                        model.select(.caption(caption.id), extend: extendSelection)
-                        if let t = model.renderState.clipMap.outputTime(atSource: caption.start) { model.seek(to: t) }
-                    }
+                rangeBlock(start: caption.start, end: caption.end, height: captionHeight, color: TrackColor.caption,
+                           item: .caption(caption.id), label: caption.text, icon: "captions.bubble",
+                           update: { s, e in model.updateCaptionTiming(caption.id, coalesce: "drag", start: s, end: e) })
             }
         }
     }
 
     /// A draggable/resizable block for a source-time range.
-    private func rangeBlock(start: Double, end: Double, height: CGFloat, color: Color, item: EditorSelection, label: String, icon: String,
+    private func rangeBlock(start modelStart: Double, end modelEnd: Double, height: CGFloat, color: Color, item: EditorSelection, label: String, icon: String,
                            update: @escaping (Double, Double) -> Void) -> some View {
         let selected = model.isSelected(item)
+        // While dragging, draw at the live position (the project is updated on release).
+        let (start, end) = liveRanges[item] ?? (modelStart, modelEnd)
         let x0 = outX(source: start), x1 = outX(source: end)
         let w = max(10, x1 - x0)
-        let map = model.renderState.clipMap
+        let map = displayMap
         func shifted(_ s: Double, by dx: CGFloat) -> Double {
             let out = map.outputTimeClamped(atSource: s) + Double(dx) / pixelsPerSecond
             return map.sourceTime(atOutput: max(0, min(map.outputDuration, out)))
         }
         return ZStack(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 6).fill(color.opacity(selected ? 0.75 : 0.45))
-            RoundedRectangle(cornerRadius: 6).strokeBorder(selected ? Color.white : color, lineWidth: selected ? 2 : 1)
+            RoundedRectangle(cornerRadius: 6, style: .continuous).fill(color.opacity(selected ? 0.75 : 0.45))
+            RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(selected ? Color.white : color, lineWidth: selected ? 2 : 1)
             HStack(spacing: 4) {
                 Image(systemName: icon).font(.system(size: 9))
                 Text(label).font(.system(size: 10, weight: .medium)).lineLimit(1)
@@ -351,19 +418,23 @@ struct EditorTimeline: View {
                 edgeHandle(alignment: .leading) { dx in
                     let origin = dragOrigin ?? (start, end)
                     dragOrigin = origin
-                    update(min(shifted(origin.start, by: dx), origin.end - 0.2), origin.end)
+                    let s = max(0, min(shifted(origin.start, by: dx), origin.end - 0.2))
+                    liveRanges = [item: (s, origin.end)]
+                    pendingCommit = { update(s, origin.end) }
                 }
                 Spacer()
                 edgeHandle(alignment: .trailing) { dx in
                     let origin = dragOrigin ?? (start, end)
                     dragOrigin = origin
-                    update(origin.start, max(shifted(origin.end, by: dx), origin.start + 0.2))
+                    let e = min(model.project.duration, max(shifted(origin.end, by: dx), origin.start + 0.2))
+                    liveRanges = [item: (origin.start, e)]
+                    pendingCommit = { update(origin.start, e) }
                 }
             }
         }
         .frame(width: w, height: height)
         .contentShape(Rectangle())
-        .gesture(DragGesture(minimumDistance: 3)
+        .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .named("timeline"))
             .onChanged { v in
                 if dragOrigin == nil {
                     // Dragging an unselected block selects just it; dragging one
@@ -381,15 +452,16 @@ struct EditorTimeline: View {
                 var s = shifted(origin.start, by: v.translation.width)
                 s = max(0, min(model.project.duration - length, s))
                 if groupOrigins.count > 1 {
-                    model.moveRanges(origins: groupOrigins, delta: s - origin.start)
+                    let origins = groupOrigins
+                    let d = model.clampedGroupDelta(origins: origins, delta: s - origin.start)
+                    liveRanges = origins.mapValues { ($0.start + d, $0.end + d) }
+                    pendingCommit = { model.moveRanges(origins: origins, delta: d) }
                 } else {
-                    update(s, s + length)
+                    liveRanges = [item: (s, s + length)]
+                    pendingCommit = { update(s, s + length) }
                 }
             }
-            .onEnded { _ in
-                dragOrigin = nil
-                groupOrigins = [:]
-            })
+            .onEnded { _ in finishDrag() })
         .simultaneousGesture(TapGesture().onEnded { model.select(item, extend: extendSelection) })
         .offset(x: x0)
     }

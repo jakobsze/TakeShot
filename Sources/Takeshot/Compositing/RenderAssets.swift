@@ -24,40 +24,108 @@ func hexComponents(_ hex: String) -> (CGFloat, CGFloat, CGFloat) {
     return (CGFloat((value & 0xFF0000) >> 16) / 255, CGFloat((value & 0x00FF00) >> 8) / 255, CGFloat(value & 0x0000FF) / 255)
 }
 
-/// macOS's own desktop pictures, read from the system at runtime (nothing
-/// is bundled), offered as background wallpapers.
+/// A background wallpaper: one of Takeshot's own packs (bundled in the app's
+/// Resources/Wallpapers/<pack>/) or one of macOS's desktop pictures, read
+/// from the system at runtime.
 struct Wallpaper: Identifiable, Hashable {
     let path: String
     let thumbnailPath: String
+    /// The pack it belongs to, shown as a tab in the Background panel.
+    var collection: String = ""
     var id: String { path }
     var name: String { URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent }
 
-    static let all: [Wallpaper] = {
-        var result: [Wallpaper] = []
-        let fm = FileManager.default
-        for dir in ["/System/Library/Desktop Pictures", "/Library/Desktop Pictures"] {
-            guard let files = try? fm.contentsOfDirectory(atPath: dir) else { continue }
-            for file in files.sorted() {
-                let ext = (file as NSString).pathExtension.lowercased()
-                guard ["heic", "jpg", "jpeg", "png"].contains(ext) else { continue }
-                let path = "\(dir)/\(file)"
-                let thumb = "\(dir)/.thumbnails/\(file)"
-                result.append(Wallpaper(path: path, thumbnailPath: fm.fileExists(atPath: thumb) ? thumb : path))
-            }
-            // Dynamic/aerial wallpapers ship only a still thumbnail; those still
-            // make perfectly good (if lower-res) backgrounds.
-            let thumbDir = "\(dir)/.thumbnails"
-            if let thumbs = try? fm.contentsOfDirectory(atPath: thumbDir) {
-                for file in thumbs.sorted() where !files.contains(file) {
-                    let ext = (file as NSString).pathExtension.lowercased()
-                    guard ["heic", "jpg", "jpeg", "png"].contains(ext) else { continue }
-                    let path = "\(thumbDir)/\(file)"
-                    result.append(Wallpaper(path: path, thumbnailPath: path))
+    /// A tab of wallpapers in the Background panel.
+    struct Collection: Identifiable, Hashable {
+        let id: String
+        let title: String
+        let wallpapers: [Wallpaper]
+    }
+
+    /// Bundled packs in tab order (folder name, tab title).
+    static let packs: [(folder: String, title: String)] = [
+        ("glow-cascade", "Glow"),
+        ("liquid-states", "Liquid"),
+        ("nebulous-hues", "Nebula"),
+        ("translucent-layers", "Layers"),
+        ("mesh-gradients", "Mesh"),
+    ]
+    static let systemCollectionID = "macos"
+
+    static let collections: [Collection] = {
+        var result: [Collection] = []
+        if let root = Bundle.main.resourceURL?.appendingPathComponent("Wallpapers", isDirectory: true) {
+            for pack in packs {
+                let dir = root.appendingPathComponent(pack.folder, isDirectory: true)
+                let files = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [])
+                    .filter { $0.lowercased().hasSuffix(".heic") }
+                    .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                let wallpapers = files.map { file -> Wallpaper in
+                    let thumb = dir.appendingPathComponent(".thumbnails/\(file)").path
+                    return Wallpaper(path: dir.appendingPathComponent(file).path,
+                                     thumbnailPath: FileManager.default.fileExists(atPath: thumb) ? thumb : dir.appendingPathComponent(file).path,
+                                     collection: pack.folder)
                 }
+                if !wallpapers.isEmpty { result.append(Collection(id: pack.folder, title: pack.title, wallpapers: wallpapers)) }
             }
         }
+        let system = systemWallpapers()
+        if !system.isEmpty { result.append(Collection(id: systemCollectionID, title: "macOS", wallpapers: system)) }
         return result
     }()
+
+    static let all: [Wallpaper] = collections.flatMap(\.wallpapers)
+
+    /// Desktop pictures sharp enough to fill a video frame. Newer macOS
+    /// versions ship most desktop pictures as `.madesktop` pointers whose full
+    /// image is only downloaded when chosen as the desktop picture; only their
+    /// tiny (~356 px) thumbnails are on disk, which looked badly blurred as a
+    /// background. So only real image files of at least `minimumSize` pixels
+    /// are offered.
+    private static func systemWallpapers() -> [Wallpaper] {
+        var result: [Wallpaper] = []
+        let fm = FileManager.default
+        var candidates: [String] = []
+        for dir in ["/System/Library/Desktop Pictures", "/Library/Desktop Pictures"] {
+            guard let files = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            candidates += files.sorted().map { "\(dir)/\($0)" }
+        }
+        candidates.append("/System/Library/Wallpapers/.default/DefaultAerial.heic")
+        for path in candidates {
+            let ext = (path as NSString).pathExtension.lowercased()
+            guard ["heic", "jpg", "jpeg", "png"].contains(ext), isLargeEnough(path) else { continue }
+            let file = (path as NSString).lastPathComponent
+            let thumb = ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent(".thumbnails/\(file)")
+            result.append(Wallpaper(path: path, thumbnailPath: fm.fileExists(atPath: thumb) ? thumb : path, collection: systemCollectionID))
+        }
+        return result
+    }
+
+    static let minimumSize = 1920
+
+    /// Reads only the image header, not the pixels.
+    private static func isLargeEnough(_ path: String) -> Bool {
+        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int
+        else { return false }
+        return max(w, h) >= minimumSize
+    }
+
+    /// The wallpaper to draw for a saved style. A bundled wallpaper saved from
+    /// an app at another location is found again by its pack and file name; a
+    /// project saved with one of the old low-resolution thumbnails gets the
+    /// first wallpaper instead.
+    static func resolvedPath(_ saved: String?) -> String? {
+        guard let saved else { return all.first?.path }
+        if all.contains(where: { $0.path == saved }) || BackgroundLibrary.isLibraryWallpaper(saved) { return saved }
+        let url = URL(fileURLWithPath: saved)
+        let pack = url.deletingLastPathComponent().lastPathComponent
+        if let match = all.first(where: { $0.collection == pack && URL(fileURLWithPath: $0.path).lastPathComponent == url.lastPathComponent }) {
+            return match.path
+        }
+        return all.first?.path
+    }
 }
 
 /// A cursor bitmap with its hotspot, sized in points.
@@ -182,7 +250,7 @@ enum RenderAssets {
         guard width > 0, height > 0,
               let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         let radius = min(CGFloat(height) / 2, fontSize * 0.6)
-        ctx.addPath(CGPath(roundedRect: CGRect(x: 0, y: 0, width: width, height: height), cornerWidth: radius, cornerHeight: radius, transform: nil))
+        ctx.addPath(ContinuousCorners.path(in: CGRect(x: 0, y: 0, width: width, height: height), radius: radius))
         ctx.setFillColor(background)
         ctx.fillPath()
         let path = CGPath(rect: CGRect(x: padX, y: padY, width: ceil(textSize.width) + 1, height: ceil(textSize.height)), transform: nil)
@@ -207,6 +275,58 @@ enum RenderAssets {
             let cx = 20 * unit + CGFloat(i) * 21 * unit
             ctx.setFillColor(color)
             ctx.fillEllipse(in: CGRect(x: cx - r, y: CGFloat(height) / 2 - r, width: r * 2, height: r * 2))
+        }
+        return ctx.makeImage()
+    }
+
+    /// A full-frame title card: optional logo, a title and a subtitle, centred.
+    static func titleCard(size: CGSize, title: String, subtitle: String, backgroundHex: String, textHex: String, logo: CGImage?) -> CGImage? {
+        let w = Int(size.width), h = Int(size.height)
+        guard w > 0, h > 0,
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.setFillColor(CGColor.fromHex(backgroundHex))
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        let unit = min(size.width, size.height) / 1080
+        let (r, g, b) = hexComponents(textHex)
+        let textColor = NSColor(srgbRed: r, green: g, blue: b, alpha: 1)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        func frame(_ text: String, size: CGFloat, weight: NSFont.Weight, alpha: CGFloat) -> (CTFrame, CGSize)? {
+            guard !text.isEmpty else { return nil }
+            let attributed = NSAttributedString(string: text, attributes: [
+                .font: NSFont.systemFont(ofSize: size, weight: weight),
+                .foregroundColor: textColor.withAlphaComponent(alpha),
+                .paragraphStyle: paragraph,
+            ])
+            let setter = CTFramesetterCreateWithAttributedString(attributed)
+            let maxW = CGFloat(w) * 0.8
+            let fit = CTFramesetterSuggestFrameSizeWithConstraints(setter, CFRange(), nil, CGSize(width: maxW, height: .greatestFiniteMagnitude), nil)
+            let rect = CGRect(x: (CGFloat(w) - maxW) / 2, y: 0, width: maxW, height: ceil(fit.height))
+            return (CTFramesetterCreateFrame(setter, CFRange(), CGPath(rect: rect, transform: nil), nil), CGSize(width: maxW, height: ceil(fit.height)))
+        }
+        let titleFrame = frame(title, size: 72 * unit, weight: .bold, alpha: 1)
+        let subtitleFrame = frame(subtitle, size: 36 * unit, weight: .medium, alpha: 0.75)
+        var logoSize = CGSize.zero
+        if let logo {
+            let lw = min(CGFloat(logo.width), 260 * unit * CGFloat(logo.width) / CGFloat(max(1, logo.height)), CGFloat(w) * 0.4)
+            logoSize = CGSize(width: lw, height: lw * CGFloat(logo.height) / CGFloat(max(1, logo.width)))
+        }
+        let gap = 28 * unit
+        let parts: [CGFloat] = [logoSize.height, titleFrame?.1.height ?? 0, subtitleFrame?.1.height ?? 0].filter { $0 > 0 }
+        let total = parts.reduce(0, +) + gap * CGFloat(max(0, parts.count - 1))
+        var top = (CGFloat(h) + total) / 2 // y-up: draw from the top down
+        if let logo, logoSize.height > 0 {
+            ctx.draw(logo, in: CGRect(x: (CGFloat(w) - logoSize.width) / 2, y: top - logoSize.height, width: logoSize.width, height: logoSize.height))
+            top -= logoSize.height + gap
+        }
+        for item in [titleFrame, subtitleFrame] {
+            guard let (f, sz) = item else { continue }
+            ctx.saveGState()
+            ctx.translateBy(x: 0, y: top - sz.height)
+            CTFrameDraw(f, ctx)
+            ctx.restoreGState()
+            top -= sz.height + gap
         }
         return ctx.makeImage()
     }

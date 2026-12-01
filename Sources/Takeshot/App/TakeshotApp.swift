@@ -47,6 +47,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { false }
 
+    /// `takeshot://` automation links (see `URLCommands`).
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls { URLCommands.handle(url) }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         RenderAssets.prepare()
         if DebugHooks.runIfRequested() || TestHarness.runIfRequested() { return }
@@ -468,6 +473,9 @@ struct TakeshotApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
+        // takeshot:// links are handled by AppDelegate; without this SwiftUI
+        // opens a second control bar for each incoming link.
+        .handlesExternalEvents(matching: [])
 
         .commands {
             CommandGroup(after: .appInfo) {
@@ -485,6 +493,7 @@ struct TakeshotApp: App {
         }
         .defaultSize(width: 1320, height: 860)
         .windowToolbarStyle(.unified(showsTitle: true))
+        .handlesExternalEvents(matching: [])
 
         Window("Recordings", id: "projects") {
             ProjectsWindow()

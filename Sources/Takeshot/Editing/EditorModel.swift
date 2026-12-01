@@ -19,6 +19,11 @@ final class EditorModel: ObservableObject {
     @Published private(set) var project: Project
     /// Output (edited timeline) time in seconds.
     @Published private(set) var playhead: Double = 0
+    /// Output time under the mouse while it hovers over the timeline. The
+    /// preview shows that frame; the playhead stays where it is.
+    @Published private(set) var hoverTime: Double?
+    private var scrubTarget: Double?
+    private var isScrubbing = false
     @Published private(set) var isPlaying = false
     /// The primary selection (what the inspector edits). Setting it directly
     /// replaces any multi-selection; use `select(_:extend:)` to add to it.
@@ -61,7 +66,6 @@ final class EditorModel: ObservableObject {
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
 
-    static let previewShortSide: CGFloat = 720
 
     static func load(folder: URL) async throws -> EditorModel {
         let project = try Project.load(from: folder)
@@ -90,7 +94,7 @@ final class EditorModel: ObservableObject {
         let state = RenderState(project: project, folder: folder, events: events, cursorLog: cursorLog, cursorImages: cursorImages,
                                 defaultArrow: RenderAssets.defaultArrow, recordingSize: recordingSize)
         self.renderState = state
-        self.box = RenderStateBox(state, highQuality: false)
+        self.box = RenderStateBox(state, highQuality: AppSettings.shared.previewQuality.highQualityScaling)
         player.actionAtItemEnd = .pause
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] time in
             MainActor.assumeIsolated {
@@ -129,7 +133,13 @@ final class EditorModel: ObservableObject {
             isPlaying = false
             playhead = CMTimeGetSeconds(player.currentTime())
         } else {
-            if playhead >= duration - 0.05 { seek(to: 0) }
+            if playhead >= duration - 0.05 {
+                seek(to: 0)
+            } else if hoverTime != nil {
+                // The player is showing the hovered frame; play from the playhead.
+                seek(to: playhead)
+            }
+            hoverTime = nil
             isPlaying = true
             player.play()
         }
@@ -144,7 +154,38 @@ final class EditorModel: ObservableObject {
     func seek(to t: Double) {
         let clamped = min(max(0, t), max(0, duration))
         playhead = clamped
+        scrubTarget = nil
         player.seek(to: CompositionBuilder.time(clamped), toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    /// Hover preview: shows the frame at `t` without moving the playhead, or
+    /// goes back to the playhead's frame when `t` is nil. Does nothing while
+    /// playing.
+    func previewHover(at t: Double?) {
+        guard !isPlaying else {
+            if hoverTime != nil { hoverTime = nil }
+            return
+        }
+        let target = t.map { min(max(0, $0), max(0, duration)) }
+        guard target != hoverTime else { return }
+        hoverTime = target
+        scrub(to: target ?? playhead)
+    }
+
+    /// Seeks one at a time and skips to the newest target: the mouse moves
+    /// faster than the compositor renders frames, and queuing every seek
+    /// made the preview lag behind the pointer.
+    private func scrub(to t: Double) {
+        scrubTarget = t
+        guard !isScrubbing else { return }
+        isScrubbing = true
+        Task { [weak self] in
+            while let self, let target = self.scrubTarget {
+                self.scrubTarget = nil
+                await self.player.seek(to: CompositionBuilder.time(target), toleranceBefore: .zero, toleranceAfter: .zero)
+            }
+            self?.isScrubbing = false
+        }
     }
 
     func step(frames: Int) {
@@ -163,7 +204,7 @@ final class EditorModel: ObservableObject {
               let composition = item.videoComposition?.mutableCopy() as? AVMutableVideoComposition else { return }
         item.videoComposition = composition
         if !isPlaying {
-            player.seek(to: CompositionBuilder.time(playhead), toleranceBefore: .zero, toleranceAfter: .zero)
+            player.seek(to: CompositionBuilder.time(hoverTime ?? playhead), toleranceBefore: .zero, toleranceAfter: .zero)
         }
     }
 
@@ -172,9 +213,10 @@ final class EditorModel: ObservableObject {
     /// Applies an edit with undo support. Rapid changes sharing a
     /// `coalesce` key (e.g. a slider drag) collapse into one undo step.
     func mutate(_ coalesce: String? = nil, _ change: (inout Project) -> Void) {
-        var next = project
+        let current = liveProject ?? project
+        var next = current
         change(&next)
-        guard !projectsEqual(next, project) else { return }
+        guard !projectsEqual(next, current) else { return }
         let now = Date()
         if !(coalesce != nil && coalesce == lastCoalesceKey && now.timeIntervalSince(lastCoalesceTime) < 1.0) {
             undoStack.append(project)
@@ -183,7 +225,42 @@ final class EditorModel: ObservableObject {
         }
         lastCoalesceKey = coalesce
         lastCoalesceTime = now
+        if liveEditing {
+            // Mid-drag: only the preview follows; `project` is published on release.
+            liveProject = next
+            refreshPreview(for: next)
+            return
+        }
         apply(next)
+    }
+
+    // MARK: Live edits (slider drags)
+
+    /// While a slider is dragged, edits update the preview but not the
+    /// published `project`. Republishing on every step redrew the whole
+    /// inspector mid-drag, and on newer macOS the grouped form then flickered
+    /// into an unstyled, wider layout. The final value is applied on release.
+    private var liveEditing = false
+    private var liveProject: Project?
+
+    func setLiveEditing(_ editing: Bool) {
+        if editing {
+            liveEditing = true
+        } else {
+            liveEditing = false
+            if let next = liveProject {
+                liveProject = nil
+                apply(next)
+            }
+        }
+    }
+
+    private func refreshPreview(for next: Project) {
+        if needsNewComposition(project, next) {
+            Task { await rebuildComposition(using: next) }
+        } else {
+            rebuildRenderState(using: next)
+        }
     }
 
     func updateStyle(_ coalesce: String? = nil, _ change: (inout StyleConfig) -> Void) {
@@ -237,7 +314,9 @@ final class EditorModel: ObservableObject {
 
     private func needsNewComposition(_ a: Project, _ b: Project) -> Bool {
         let sa = a.style, sb = b.style
-        return a.clips != b.clips
+        let videoBackgroundChanged = (sa.backgroundType == .video || sb.backgroundType == .video)
+            && (sa.backgroundType != sb.backgroundType || sa.backgroundVideoPath != sb.backgroundVideoPath)
+        return a.clips != b.clips || videoBackgroundChanged
             || sa.aspectRatio != sb.aspectRatio || sa.cropRect != sb.cropRect
             || sa.masterVolume != sb.masterVolume || sa.microphoneVolume != sb.microphoneVolume || sa.systemAudioVolume != sb.systemAudioVolume
             || sa.muteMicrophone != sb.muteMicrophone || sa.muteSystemAudio != sb.muteSystemAudio || sa.improveMicrophone != sb.improveMicrophone
@@ -252,30 +331,35 @@ final class EditorModel: ObservableObject {
     }
 
     /// Recomputes motion tracks off the main thread, then refreshes the preview.
-    private func rebuildRenderState() {
+    private func rebuildRenderState(using override: Project? = nil) {
         stateGeneration += 1
         let generation = stateGeneration
-        let project = self.project
+        let project = override ?? self.project
+        // A live (mid-drag) preview only feeds the renderer; publishing it would
+        // redraw the inspector on every step. It is published on release.
+        let live = override != nil
         let folder = self.folder, events = self.events, log = cursorLog, images = cursorImages, arrow = defaultArrow, size = recordingSize
         Task.detached(priority: .userInitiated) {
             let state = RenderState(project: project, folder: folder, events: events, cursorLog: log, cursorImages: images, defaultArrow: arrow, recordingSize: size)
             await MainActor.run {
                 guard generation == self.stateGeneration else { return }
-                self.renderState = state
+                if !live { self.renderState = state }
                 self.box.state = state
                 self.refreshFrame()
             }
         }
     }
 
-    func rebuildComposition() async {
+    func rebuildComposition(using override: Project? = nil) async {
         compositionGeneration += 1
         let generation = compositionGeneration
         stateGeneration += 1
-        let state = makeState(project)
-        renderState = state
+        let state = makeState(override ?? project)
+        if override == nil { renderState = state }
         box.state = state
-        let canvas = state.canvasSize(shortSide: Self.previewShortSide)
+        let quality = AppSettings.shared.previewQuality
+        box.highQuality = quality.highQualityScaling
+        let canvas = state.canvasSize(shortSide: quality.shortSide)
         do {
             let built = try await CompositionBuilder.build(state: state, box: box, renderSize: canvas, fps: 60)
             guard generation == compositionGeneration else { return }
@@ -430,10 +514,7 @@ final class EditorModel: ObservableObject {
     /// drag-start positions (group drag on the timeline).
     func moveRanges(origins: [EditorSelection: (start: Double, end: Double)], delta: Double) {
         guard !origins.isEmpty else { return }
-        // Keep the whole group inside the recording.
-        let minStart = origins.values.map(\.start).min() ?? 0
-        let maxEnd = origins.values.map(\.end).max() ?? 0
-        let d = max(-minStart, min(project.duration - maxEnd, delta))
+        let d = clampedGroupDelta(origins: origins, delta: delta)
         mutate("group-move") { p in
             for (item, o) in origins {
                 switch item {
@@ -488,14 +569,32 @@ final class EditorModel: ObservableObject {
 
     /// Moves a clip edge, bounded by its neighbours and the recording.
     func trimClip(_ id: UUID, start: Double? = nil, end: Double? = nil) {
+        guard let trimmed = clampedTrim(id, start: start, end: end) else { return }
         mutate("trim-\(id)") { p in
-            let sorted = p.clips.sorted { $0.sourceStart < $1.sourceStart }
-            guard let i = sorted.firstIndex(where: { $0.id == id }), let pi = p.clips.firstIndex(where: { $0.id == id }) else { return }
-            let lower = i > 0 ? sorted[i - 1].sourceEnd : 0
-            let upper = i + 1 < sorted.count ? sorted[i + 1].sourceStart : p.duration
-            if let start { p.clips[pi].sourceStart = min(max(lower, start), p.clips[pi].sourceEnd - 0.1) }
-            if let end { p.clips[pi].sourceEnd = max(min(upper, end), p.clips[pi].sourceStart + 0.1) }
+            guard let pi = p.clips.firstIndex(where: { $0.id == id }) else { return }
+            p.clips[pi].sourceStart = trimmed.start
+            p.clips[pi].sourceEnd = trimmed.end
         }
+    }
+
+    /// Where a clip's edges end up for a trim, kept between its neighbours and
+    /// at least 0.1 s long. Shared by the timeline's live drag preview and `trimClip`.
+    func clampedTrim(_ id: UUID, start: Double? = nil, end: Double? = nil) -> (start: Double, end: Double)? {
+        let sorted = project.clips.sorted { $0.sourceStart < $1.sourceStart }
+        guard let i = sorted.firstIndex(where: { $0.id == id }) else { return nil }
+        let lower = i > 0 ? sorted[i - 1].sourceEnd : 0
+        let upper = i + 1 < sorted.count ? sorted[i + 1].sourceStart : project.duration
+        var s = sorted[i].sourceStart, e = sorted[i].sourceEnd
+        if let start { s = min(max(lower, start), e - 0.1) }
+        if let end { e = max(min(upper, end), s + 0.1) }
+        return (s, e)
+    }
+
+    /// The group-move offset `moveRanges` will use: keeps the whole group inside the recording.
+    func clampedGroupDelta(origins: [EditorSelection: (start: Double, end: Double)], delta: Double) -> Double {
+        let minStart = origins.values.map(\.start).min() ?? 0
+        let maxEnd = origins.values.map(\.end).max() ?? 0
+        return max(-minStart, min(project.duration - maxEnd, delta))
     }
 
     func resetCuts() {
@@ -616,6 +715,17 @@ final class EditorModel: ObservableObject {
         }
     }
 
+    /// Makes one zoom's blur settings the project defaults and clears every
+    /// zoom's own overrides, as one undo step.
+    func useBlurForAllZooms(_ id: UUID) {
+        guard let source = project.zoomRanges.first(where: { $0.id == id }) else { return }
+        mutate { p in
+            if let v = source.zoomBlur { p.style.motionBlurZoom = v }
+            if let v = source.motionBlur { p.style.motionBlurPan = v }
+            for i in p.zoomRanges.indices { p.zoomRanges[i].zoomBlur = nil; p.zoomRanges[i].motionBlur = nil }
+        }
+    }
+
     func deleteZoom(_ id: UUID) {
         mutate { $0.zoomRanges.removeAll { $0.id == id } }
     }
@@ -702,8 +812,101 @@ final class EditorModel: ObservableObject {
         }
     }
 
+    /// Adds a caption of your own at the playhead (2.5 s, or up to the next
+    /// caption), turns captions on and selects it for typing.
+    func addCaption(text: String = "New caption") {
+        let s = sourceTimeAtPlayhead
+        var e = min(project.duration, s + 2.5)
+        if let next = project.captions.map(\.start).filter({ $0 > s + 0.05 }).min() { e = min(e, next) }
+        e = max(e, min(project.duration, s + 0.5))
+        let caption = CaptionSegment(start: s, end: e, text: text)
+        mutate { p in
+            p.captions.append(caption)
+            p.captions.sort { $0.start < $1.start }
+            p.style.showCaptions = true
+        }
+        selection = .caption(caption.id)
+    }
+
+    func updateCaptionTiming(_ id: UUID, coalesce: String? = nil, start: Double, end: Double) {
+        mutate(coalesce.map { "\($0)-\(id)" }) { p in
+            guard let i = p.captions.firstIndex(where: { $0.id == id }) else { return }
+            p.captions[i].start = max(0, start)
+            p.captions[i].end = min(p.duration, max(start + 0.2, end))
+            p.captions.sort { $0.start < $1.start }
+        }
+    }
+
+    /// Loads an SRT or WebVTT file. Its times are taken as times in the edited
+    /// video (as exported), so they line up after cuts and speed changes.
+    /// Returns the number of captions added.
+    @discardableResult
+    func importCaptions(from url: URL, replacing: Bool) throws -> Int {
+        let cues = try CaptionFiles.parse(String(contentsOf: url, encoding: .utf8))
+        let map = renderState.clipMap
+        let imported = cues.compactMap { cue -> CaptionSegment? in
+            let s = map.sourceTime(atOutput: min(cue.start, map.outputDuration))
+            let e = map.sourceTime(atOutput: min(cue.end, map.outputDuration))
+            guard e - s > 0.05 else { return nil }
+            return CaptionSegment(start: s, end: e, text: cue.text)
+        }
+        guard !imported.isEmpty else { throw CaptionFiles.ParseError.noCues }
+        mutate { p in
+            if replacing { p.captions = [] }
+            p.captions += imported
+            p.captions.sort { $0.start < $1.start }
+            p.style.showCaptions = true
+        }
+        return imported.count
+    }
+
     func deleteCaption(_ id: UUID) {
         mutate { $0.captions.removeAll { $0.id == id } }
+    }
+
+    /// All transcribed words in source order.
+    var transcriptWords: [CaptionWord] {
+        project.captions.sorted { $0.start < $1.start }.flatMap { $0.words ?? [] }
+    }
+
+    /// Whether a word is still in the edit (not inside a cut).
+    func isWordKept(_ word: CaptionWord) -> Bool {
+        renderState.clipMap.outputTime(atSource: (word.start + word.end) / 2) != nil
+    }
+
+    /// Cuts the given words out of the video. Each cut reaches into the gaps
+    /// around the word (but never into the neighbouring words), so no partial
+    /// syllables are left behind. Neighbouring selected words become one cut.
+    func cutWords(_ ids: Set<UUID>) {
+        let words = transcriptWords
+        var spans: [(Double, Double)] = []
+        for (i, w) in words.enumerated() where ids.contains(w.id) {
+            let previousEnd = i > 0 ? words[i - 1].end : 0
+            let nextStart = i + 1 < words.count ? words[i + 1].start : project.duration
+            let a = max(previousEnd, w.start - 0.08), b = min(nextStart, w.end + 0.08)
+            if let last = spans.last, a - last.1 < 0.25 { spans[spans.count - 1].1 = b } else { spans.append((a, b)) }
+        }
+        guard !spans.isEmpty else { return }
+        mutate { p in
+            for (a, b) in spans.reversed() { self.cut(&p, from: a, to: b) }
+        }
+        seek(to: min(playhead, duration))
+    }
+
+    /// Cuts every filler word ("um", "uh"…) still in the edit. Returns how many.
+    @discardableResult
+    func removeFillerWords() -> Int {
+        guard project.captions.contains(where: { $0.words != nil }) else {
+            errorMessage = "Generate captions first: filler words are found in the transcript."
+            return 0
+        }
+        let fillers = transcriptWords.filter { $0.isFiller && isWordKept($0) }
+        guard !fillers.isEmpty else {
+            errorMessage = "No filler words (um, uh…) found in the transcript."
+            return 0
+        }
+        cutWords(Set(fillers.map(\.id)))
+        return fillers.count
     }
 
     func clearCaptions() {
@@ -738,6 +941,33 @@ final class EditorModel: ObservableObject {
                 errorMessage = "Couldn't enhance audio: \(error.localizedDescription)"
             }
         }
+    }
+
+    // MARK: - Cursor size changes
+
+    func addCursorSize() {
+        let s = renderState.clipMap.sourceTime(atOutput: playhead)
+        let range = CursorSizeRange(start: s, end: min(project.duration, s + 3), scale: 2)
+        mutate { $0.cursorSizes.append(range) }
+    }
+
+    func updateCursorSize(_ id: UUID, _ change: (inout CursorSizeRange) -> Void) {
+        mutate("cursor-size-\(id)") { p in
+            guard let i = p.cursorSizes.firstIndex(where: { $0.id == id }) else { return }
+            change(&p.cursorSizes[i])
+            p.cursorSizes[i].end = min(p.duration, max(p.cursorSizes[i].start + 0.2, p.cursorSizes[i].end))
+        }
+    }
+
+    func deleteCursorSize(_ id: UUID) {
+        mutate { $0.cursorSizes.removeAll { $0.id == id } }
+    }
+
+    // MARK: - Brand
+
+    func applyBrand(_ name: String) {
+        guard let (kit, logo) = BrandStore.load(name: name) else { return }
+        updateStyle { kit.apply(to: &$0, logoPath: logo) }
     }
 
     // MARK: - Presets & misc
