@@ -95,7 +95,7 @@ enum NonRecordedDisplayOverlay {
                 let cocoa = CGRect(x: hole.minX, y: primaryHeight - hole.maxY, width: hole.width, height: hole.height)
                 let local = cocoa.offsetBy(dx: -entry.screen.frame.minX, dy: -entry.screen.frame.minY)
                 if local.intersects(CGRect(origin: .zero, size: entry.screen.frame.size)) {
-                    path.addRoundedRect(in: local, cornerWidth: cornerRadius, cornerHeight: cornerRadius)
+                    path.addPath(ContinuousCorners.path(in: local, radius: cornerRadius))
                 }
             }
             entry.layer.path = path

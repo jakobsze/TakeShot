@@ -21,6 +21,8 @@ let package = Package(
                 .linkedFramework("ApplicationServices"),
                 // Find Sparkle.framework inside the app bundle at runtime.
                 .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"]),
+                // On-device AI (macOS 26+); weak so the app still opens on macOS 13–15.
+                .unsafeFlags(["-Xlinker", "-weak_framework", "-Xlinker", "FoundationModels"]),
             ]
         )
     ]

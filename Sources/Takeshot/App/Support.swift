@@ -98,6 +98,31 @@ struct CoffeeButton: View {
     }
 }
 
+/// Toolbar version: a native prominent button, so it has exactly the shape and
+/// height of the other toolbar buttons (e.g. Export), tinted yellow with
+/// black text and the takeaway cup.
+struct CoffeeToolbarButton: View {
+    var body: some View {
+        Button {
+            Support.openDonatePage()
+        } label: {
+            HStack(spacing: 6) {
+                CoffeeCup()
+                    .frame(width: 11, height: 15)
+                Text("Buy me a coffee")
+                    .fixedSize()
+            }
+            .foregroundStyle(.black)
+            .padding(.horizontal, 2)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(Color(red: 1, green: 0xDD / 255.0, blue: 0))
+        .controlSize(.regular)
+        .help("Opens buymeacoffee.com in your browser")
+        .accessibilityLabel("Buy me a coffee")
+    }
+}
+
 /// A takeaway cup: white, outlined in black, with a lid and a sleeve line.
 private struct CoffeeCup: View {
     var body: some View {
@@ -126,15 +151,15 @@ private struct CoffeeCup: View {
                 }
                 .stroke(.black, style: StrokeStyle(lineWidth: line, lineJoin: .round))
                 // Lid.
-                RoundedRectangle(cornerRadius: line)
+                RoundedRectangle(cornerRadius: line, style: .continuous)
                     .fill(.white)
-                    .overlay(RoundedRectangle(cornerRadius: line).stroke(.black, lineWidth: line))
+                    .overlay(RoundedRectangle(cornerRadius: line, style: .continuous).stroke(.black, lineWidth: line))
                     .frame(width: w * 0.96, height: h * 0.16)
                     .position(x: w / 2, y: h * 0.22)
                 // Lid top.
-                RoundedRectangle(cornerRadius: line)
+                RoundedRectangle(cornerRadius: line, style: .continuous)
                     .fill(.white)
-                    .overlay(RoundedRectangle(cornerRadius: line).stroke(.black, lineWidth: line))
+                    .overlay(RoundedRectangle(cornerRadius: line, style: .continuous).stroke(.black, lineWidth: line))
                     .frame(width: w * 0.62, height: h * 0.12)
                     .position(x: w / 2, y: h * 0.08)
             }
@@ -181,8 +206,8 @@ private struct OrangeCoffeeButton: View {
             }
             .padding(.horizontal, large ? 32 : 16)
             .padding(.vertical, large ? 16 : 7)
-            .background(Capsule().fill(DonationArt.orange))
-            .contentShape(Capsule())
+            .background(Capsule(style: .continuous).fill(DonationArt.orange))
+            .contentShape(Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
         .help("Opens buymeacoffee.com in your browser")

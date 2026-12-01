@@ -8,20 +8,84 @@ struct LabeledSlider: View {
     let range: ClosedRange<Double>
     var format: String = "%.2f"
     var suffix: String = ""
+    @Environment(\.sliderEditing) private var sliderEditing
+    /// The knob's value while dragging; the model doesn't republish until
+    /// release (see `EditorModel.setLiveEditing`), so it can't drive the knob.
+    @State private var dragValue: Double?
 
     var body: some View {
         LabeledContent(label) {
             HStack(spacing: 8) {
-                Slider(value: $value, in: range)
+                // The slider only ever takes the row's width: on newer macOS its
+                // knob grows into a larger glass lens while dragged, and if that
+                // could widen the row, the whole inspector form re-laid out wider
+                // for a frame (the panel flickered during drags).
+                Slider(value: Binding(get: { dragValue ?? value }, set: { dragValue = $0; value = $0 }), in: range,
+                       onEditingChanged: { editing in
+                           sliderEditing(editing)
+                           // After the editor has applied the value (also deferred), so
+                           // the knob doesn't flash back to the old value.
+                           if !editing { DispatchQueue.main.async { dragValue = nil } }
+                       })
                     .labelsHidden()
                     .accessibilityLabel(label)
-                Text(String(format: format, value) + suffix)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(width: 42, alignment: .trailing)
+                    .frame(minWidth: 60, maxWidth: .infinity)
+                ValueField(label: label, value: Binding(get: { dragValue ?? value }, set: { value = $0 }),
+                           range: range, format: format, suffix: suffix)
+                    .fixedSize()
             }
-            .frame(minWidth: 150)
+            .frame(minWidth: 150, maxWidth: .infinity)
         }
+    }
+}
+
+/// The number next to a slider, editable by typing. Shows the formatted value
+/// ("1.0x", "45°") until clicked; Return or clicking away applies the typed
+/// number, limited to the slider's range. Escape restores the current value.
+struct ValueField: View {
+    let label: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let format: String
+    let suffix: String
+
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    private var formatted: String { String(format: format, value) + suffix }
+
+    var body: some View {
+        TextField(label, text: $text)
+            .labelsHidden()
+            .textFieldStyle(.roundedBorder)
+            .font(.caption.monospacedDigit())
+            .multilineTextAlignment(.trailing)
+            .frame(width: 58)
+            .focused($focused)
+            .onAppear { text = formatted }
+            .onChange(of: value) { _ in if !focused { text = formatted } }
+            .onChange(of: focused) { isFocused in if !isFocused { commit() } }
+            // Leave the field after Return so editor shortcuts (Space, arrows) work again.
+            .onSubmit { commit(); focused = false }
+            .onExitCommand { text = formatted; focused = false }
+            .accessibilityLabel("\(label) value")
+            .help("Type a value between \(String(format: format, range.lowerBound))\(suffix) and \(String(format: format, range.upperBound))\(suffix)")
+    }
+
+    private func commit() {
+        if let typed = Self.number(in: text) {
+            let clamped = min(max(typed, range.lowerBound), range.upperBound)
+            if clamped != value { value = clamped }
+        }
+        text = formatted
+    }
+
+    /// The first number in the text, accepting "1,5" as well as "1.5" and
+    /// ignoring units such as "x", "%", "°" or "s".
+    static func number(in text: String) -> Double? {
+        let cleaned = text.replacingOccurrences(of: ",", with: ".")
+        guard let match = cleaned.range(of: #"-?(\d+(\.\d*)?|\.\d+)"#, options: .regularExpression) else { return nil }
+        return Double(cleaned[match])
     }
 }
 
@@ -139,7 +203,7 @@ struct RectEditorView: View {
             }
         }
         .aspectRatio(aspect, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 }
 
@@ -176,7 +240,7 @@ struct PointPickerView: View {
             })
         }
         .aspectRatio(aspect, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 }
 
@@ -187,16 +251,21 @@ struct WallpaperThumb: View {
     @State private var image: NSImage?
 
     var body: some View {
-        ZStack {
-            if let image {
-                Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
-            } else {
-                Rectangle().fill(Color.gray.opacity(0.3))
+        // The shape decides the size; the image only fills it. Letting the
+        // image size the thumbnail gave it a preferred width of the picture
+        // itself, and after a redraw the inspector form laid out that wide.
+        Rectangle()
+            .fill(Color.gray.opacity(0.3))
+            .frame(minWidth: 0, maxWidth: .infinity)
+            .frame(height: 44)
+            .overlay {
+                if let image {
+                    Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
+                }
             }
-        }
-        .frame(height: 44)
-        .clipShape(RoundedRectangle(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).stroke(selected ? Color.accentColor : Color.clear, lineWidth: 2.5))
+            .clipped()
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(selected ? Color.accentColor : Color.clear, lineWidth: 2.5))
         .help(wallpaper.name)
         .task(id: wallpaper.thumbnailPath) {
             let path = wallpaper.thumbnailPath
@@ -216,5 +285,62 @@ extension View {
     /// Section header styling for inspector groups.
     func inspectorHeader() -> some View {
         self.font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary).textCase(.uppercase)
+    }
+}
+
+/// Called when a slider drag starts (true) and ends (false); the editor uses it
+/// to update only the preview mid-drag. A no-op outside the editor.
+private struct SliderEditingKey: EnvironmentKey {
+    static let defaultValue: (Bool) -> Void = { _ in }
+}
+
+extension EnvironmentValues {
+    var sliderEditing: (Bool) -> Void {
+        get { self[SliderEditingKey.self] }
+        set { self[SliderEditingKey.self] = newValue }
+    }
+}
+
+/// Equal-width tabs in a rounded track, like a segmented control but with a
+/// fixed size: it always takes exactly the width it is given.
+struct TabStrip<Option: Hashable>: View {
+    let options: [Option]
+    let label: KeyPath<Option, String>
+    @Binding var selection: Option
+    /// false = a quieter strip (grey selection) for a second row of tabs under a main one.
+    var prominent: Bool = true
+    @Environment(\.controlActiveState) private var activeState
+
+    private var accented: Bool { prominent && activeState != .inactive }
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.self) { option in
+                let selected = option == selection
+                Button {
+                    selection = option
+                } label: {
+                    Text(option[keyPath: label])
+                        .font(.callout.weight(selected ? .medium : .regular))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .foregroundStyle(selected && accented ? Color.white : Color.primary)
+                        .frame(minWidth: 0, maxWidth: .infinity)
+                        .frame(height: 24)
+                        .background {
+                            if selected {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(accented ? Color.accentColor : Color.primary.opacity(0.15))
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .frame(minWidth: 0, maxWidth: .infinity)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.07)))
     }
 }

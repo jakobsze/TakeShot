@@ -82,9 +82,9 @@ private struct DockGuidesView: View {
         ZStack(alignment: .topLeading) {
             Color(nsColor: .shadowColor).opacity(0.14)
             ForEach(guides) { guide in
-                Capsule()
+                Capsule(style: .continuous)
                     .fill(guide.isTarget ? AnyShapeStyle(Color.accentColor.opacity(0.3)) : AnyShapeStyle(.thinMaterial))
-                    .overlay(Capsule().strokeBorder(guide.isTarget ? Color.accentColor : Color.primary.opacity(0.4),
+                    .overlay(Capsule(style: .continuous).strokeBorder(guide.isTarget ? Color.accentColor : Color.primary.opacity(0.4),
                                                     lineWidth: guide.isTarget ? 2 : 1))
                     .opacity(guide.isTarget ? 1 : 0.85)
                     .frame(width: guide.rect.width, height: guide.rect.height)

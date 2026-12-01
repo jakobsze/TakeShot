@@ -22,6 +22,9 @@ final class RecordingSession {
     private(set) var isPaused = false
     private var pausedTotal: CFTimeInterval = 0
     private var pauseStartedAt: CFTimeInterval?
+    /// Saves events and a draft project every few seconds, so a take can be
+    /// recovered if the app stops mid-recording (see `ProjectRecovery`).
+    private var checkpointTimer: Timer?
 
     /// Seconds recorded so far, excluding pauses.
     var elapsed: Double {
@@ -59,6 +62,12 @@ final class RecordingSession {
         cursorRecorder.start(folder: folder) { [inputRecorder] in inputRecorder.sessionTime() }
 
         try await screenEngine.start(source: config.source, config: config, outputURL: folder.appendingPathComponent("screen.mov"))
+        writeCheckpoint()
+        let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.writeCheckpoint() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        checkpointTimer = timer
 
         hasWebcam = false
         if config.cameraDeviceID != nil || config.microphoneDeviceID != nil {
@@ -71,6 +80,31 @@ final class RecordingSession {
             }
         }
     }
+
+    /// Writes events.json and the recovery draft (`ProjectRecovery.draftFileName`).
+    private func writeCheckpoint() {
+        guard let folder, let config else { return }
+        if let data = try? JSONEncoder().encode(inputRecorder.log) {
+            try? data.write(to: folder.appendingPathComponent("events.json"), options: .atomic)
+        }
+        var draft = Project(name: ProjectPaths.defaultName(for: config.source), duration: 0,
+                            displayFrameX: displayFrame.origin.x, displayFrameY: displayFrame.origin.y,
+                            displayFrameWidth: displayFrame.width, displayFrameHeight: displayFrame.height)
+        draft.screenOffset = (screenEngine.firstFramePTSSeconds ?? sessionStart) - sessionStart
+        draft.hasSystemAudio = screenEngine.hasAudio
+        draft.style = AppSettings.shared.styleForNewProject()
+        if let data = try? JSONEncoder().encode(draft) {
+            try? data.write(to: folder.appendingPathComponent(ProjectRecovery.draftFileName), options: .atomic)
+        }
+    }
+
+    private func stopCheckpoints() {
+        checkpointTimer?.invalidate()
+        checkpointTimer = nil
+    }
+
+    /// Leaves out Takeshot windows opened after recording started.
+    func refreshExclusions() async { await screenEngine.refreshExclusions() }
 
     func pause() {
         guard !isPaused else { return }
@@ -95,6 +129,7 @@ final class RecordingSession {
 
     /// Stops everything and deletes the project folder.
     func cancel() async {
+        stopCheckpoints()
         inputRecorder.stop()
         cursorRecorder.stop()
         await screenEngine.cancel()
@@ -106,6 +141,7 @@ final class RecordingSession {
     func stop() async throws -> URL {
         guard let folder, let config else { throw NSError(domain: "RecordingSession", code: 1) }
         if isPaused { resume() }
+        stopCheckpoints()
 
         inputRecorder.stop()
         cursorRecorder.stop()
@@ -154,6 +190,7 @@ final class RecordingSession {
             project.zoomRanges = AutoZoomGenerator.generate(events: events.events, project: project)
         }
         try project.save(to: folder)
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent(ProjectRecovery.draftFileName))
 
         return folder
     }

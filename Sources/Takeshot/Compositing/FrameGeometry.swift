@@ -17,6 +17,8 @@ struct FrameGeometry {
     let titleBarHeight: CGFloat
     let border: CGFloat
     let cornerRadius: CGFloat
+    /// Device drawn around the card (`DeviceChrome`).
+    var device: DeviceFrame = .none
 
     init(style: StyleConfig, sourceSize: CGSize, canvas: CGSize, sideBySide: Bool = false) {
         self.canvas = canvas
@@ -32,6 +34,16 @@ struct FrameGeometry {
                 avail.size.height = (avail.height - gap) * 0.64
             }
         }
+        // Room for a device frame: its bezel all round, plus a laptop's base or
+        // a display's stand below.
+        device = sideBySide ? .none : style.deviceFrame
+        switch device {
+        case .none: break
+        case .phone: avail = avail.insetBy(dx: avail.width * 0.04, dy: avail.height * 0.04)
+        case .laptop, .display:
+            avail = avail.insetBy(dx: avail.width * 0.07, dy: avail.height * 0.03)
+            avail.size.height -= avail.height * (device == .laptop ? 0.06 : 0.16)
+        }
         available = avail
 
         switch style.windowFrame {
@@ -39,11 +51,14 @@ struct FrameGeometry {
         default: titleBarHeight = 0
         }
         border = style.windowFrame == .glass ? 12 * unit : CGFloat(style.insetPadding) * unit
-        cornerRadius = CGFloat(style.cornerRadius) * unit
+        var radius = CGFloat(style.cornerRadius) * unit
 
         let ar = sourceSize.height > 0 ? sourceSize.width / sourceSize.height : 16.0 / 9
         let w = max(2, min(avail.width - 2 * border, (avail.height - 2 * border - titleBarHeight) * ar))
         let h = w / ar
+        // A phone's screen has large rounded corners.
+        if device == .phone { radius = max(radius, min(w, h) * 0.09) }
+        cornerRadius = radius
         let cardSize = CGSize(width: w + 2 * border, height: h + 2 * border + titleBarHeight)
         card = CGRect(x: avail.midX - cardSize.width / 2, y: avail.midY - cardSize.height / 2, width: cardSize.width, height: cardSize.height)
         content = CGRect(x: card.minX + border, y: card.minY + border + titleBarHeight, width: w, height: h)
@@ -57,13 +72,14 @@ struct FrameGeometry {
         if canvas.width >= canvas.height {
             let x = available.maxX + gap
             let w = canvas.width - pad - x
-            let h = min(available.height, w * 1.25)
-            return CGRect(x: x, y: canvas.height / 2 - h / 2, width: w, height: h)
+            // Same height as the card and level with it, unless that would be too tall for the slot.
+            let h = min(card.height, w * 1.25)
+            return CGRect(x: x, y: card.midY - h / 2, width: w, height: h)
         } else {
             let y = available.maxY + gap
             let h = canvas.height - pad - y
-            let w = min(available.width, h * 1.25)
-            return CGRect(x: canvas.width / 2 - w / 2, y: y, width: w, height: h)
+            let w = min(card.width, h * 1.25)
+            return CGRect(x: card.midX - w / 2, y: y, width: w, height: h)
         }
     }
 
@@ -118,5 +134,25 @@ extension CGRect {
     func lerp(to other: CGRect, _ t: CGFloat) -> CGRect {
         CGRect(x: minX + (other.minX - minX) * t, y: minY + (other.minY - minY) * t,
                width: width + (other.width - width) * t, height: height + (other.height - height) * t)
+    }
+}
+
+extension FrameGeometry {
+    /// The same layout seen through a camera that zooms `scale`× into the
+    /// canvas window starting at `origin` (top-left canvas coordinates): rects
+    /// move and grow, and pixel sizes (corners, border, unit) grow with them.
+    init(zooming other: FrameGeometry, scale s: CGFloat, origin o: CGPoint) {
+        func z(_ r: CGRect) -> CGRect {
+            CGRect(x: (r.minX - o.x) * s, y: (r.minY - o.y) * s, width: r.width * s, height: r.height * s)
+        }
+        canvas = other.canvas
+        unit = other.unit * s
+        available = z(other.available)
+        card = z(other.card)
+        content = z(other.content)
+        titleBarHeight = other.titleBarHeight * s
+        border = other.border * s
+        cornerRadius = other.cornerRadius * s
+        device = other.device
     }
 }

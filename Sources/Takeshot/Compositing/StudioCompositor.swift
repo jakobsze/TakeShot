@@ -10,10 +10,13 @@ final class RenderStateBox: @unchecked Sendable {
     private let lock = NSLock()
     private var _state: RenderState
     private var _highQuality: Bool
+    /// Export only: leave the background out so the frame keeps its alpha.
+    let transparent: Bool
 
-    init(_ state: RenderState, highQuality: Bool) {
+    init(_ state: RenderState, highQuality: Bool, transparent: Bool = false) {
         _state = state
         _highQuality = highQuality
+        self.transparent = transparent
     }
 
     var state: RenderState {
@@ -22,8 +25,8 @@ final class RenderStateBox: @unchecked Sendable {
     }
 
     var highQuality: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return _highQuality
+        get { lock.lock(); defer { lock.unlock() }; return _highQuality }
+        set { lock.lock(); _highQuality = newValue; lock.unlock() }
     }
 }
 
@@ -35,15 +38,20 @@ final class StudioInstruction: NSObject, AVVideoCompositionInstructionProtocol {
     let passthroughTrackID = kCMPersistentTrackID_Invalid
     let screenTrackID: CMPersistentTrackID
     let cameraTrackID: CMPersistentTrackID?
+    /// Looping background video, when the background is a video.
+    let backgroundTrackID: CMPersistentTrackID?
     let box: RenderStateBox
 
-    init(timeRange: CMTimeRange, screenTrackID: CMPersistentTrackID, cameraTrackID: CMPersistentTrackID?, box: RenderStateBox) {
+    init(timeRange: CMTimeRange, screenTrackID: CMPersistentTrackID, cameraTrackID: CMPersistentTrackID?,
+         backgroundTrackID: CMPersistentTrackID? = nil, box: RenderStateBox) {
         self.timeRange = timeRange
         self.screenTrackID = screenTrackID
         self.cameraTrackID = cameraTrackID
+        self.backgroundTrackID = backgroundTrackID
         self.box = box
         var ids = [NSNumber(value: screenTrackID)]
         if let cameraTrackID { ids.append(NSNumber(value: cameraTrackID)) }
+        if let backgroundTrackID { ids.append(NSNumber(value: backgroundTrackID)) }
         self.requiredSourceTrackIDs = ids
     }
 }
@@ -144,9 +152,12 @@ final class StudioCompositor: NSObject, AVVideoCompositing {
         }
         let size = request.renderContext.size
         let t = CMTimeGetSeconds(request.compositionTime)
+        let backgroundFrame = instruction.backgroundTrackID.flatMap { request.sourceFrame(byTrackID: $0) }.map { CIImage(cvPixelBuffer: $0) }
         let image = FrameRenderer.shared.render(state: state, outputTime: t, screen: screen, camera: camera, cameraMask: cameraMask,
+                                                backgroundFrame: backgroundFrame,
                                                 cameraFocus: state.project.style.cameraAutoFrame ? faceCenter : nil,
-                                                canvas: size, highQuality: instruction.box.highQuality)
+                                                canvas: size, highQuality: instruction.box.highQuality,
+                                                transparent: instruction.box.transparent)
         FrameRenderer.shared.context.render(image, to: output, bounds: CGRect(origin: .zero, size: size), colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
         request.finish(withComposedVideoFrame: output)
     }
@@ -297,6 +308,25 @@ enum CompositionBuilder {
             }
         }
 
+        // Background video, muted and looped to fill the edit.
+        var backgroundTrack: AVMutableCompositionTrack?
+        if style.backgroundType == .video, let path = style.backgroundVideoPath, outputDuration > 0 {
+            let videoAsset = AVURLAsset(url: URL(fileURLWithPath: path))
+            if let source = try? await videoAsset.loadTracks(withMediaType: .video).first,
+               let sourceRange = try? await source.load(.timeRange), CMTimeGetSeconds(sourceRange.duration) > 0.2,
+               let track = composition.addMutableTrack(withMediaType: .video, preferredTrackID: invalid) {
+                let length = CMTimeGetSeconds(sourceRange.duration)
+                var at = 0.0
+                while at < outputDuration - 0.01 {
+                    let len = min(length, outputDuration - at)
+                    try? track.insertTimeRange(CMTimeRange(start: sourceRange.start, duration: time(len)), of: source, at: time(at))
+                    at += len
+                }
+                backgroundTrack = track
+            }
+            withExtendedLifetime(videoAsset) {}
+        }
+
         // Synthetic click sounds at each (visible) click.
         var clickTracks: [AVMutableCompositionTrack] = []
         if style.clickSound, !style.hideCursor {
@@ -355,7 +385,8 @@ enum CompositionBuilder {
         videoComposition.frameDuration = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
         let fullRange = CMTimeRange(start: .zero, duration: composition.duration)
         videoComposition.instructions = [StudioInstruction(timeRange: fullRange, screenTrackID: compScreen.trackID,
-                                                           cameraTrackID: compCamera?.trackID, box: box)]
+                                                           cameraTrackID: compCamera?.trackID,
+                                                           backgroundTrackID: backgroundTrack?.trackID, box: box)]
 
         return BuiltComposition(composition: composition, videoComposition: videoComposition, audioMix: audioMix, outputDuration: outputDuration)
     }

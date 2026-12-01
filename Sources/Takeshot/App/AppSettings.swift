@@ -35,6 +35,10 @@ final class AppSettings: ObservableObject {
     @Published var afterRecording: AfterRecordingAction { didSet { defaults.set(afterRecording.rawValue, forKey: "afterRecording") } }
     @Published var defaultPresetName: String? { didSet { defaults.set(defaultPresetName, forKey: "defaultPresetName") } }
     @Published var useLastStyleForNewProjects: Bool { didSet { defaults.set(useLastStyleForNewProjects, forKey: "useLastStyleForNewProjects") } }
+    /// Put the exported file on the clipboard when an export finishes.
+    @Published var copyExportToClipboard: Bool { didSet { defaults.set(copyExportToClipboard, forKey: "copyExportToClipboard") } }
+    /// Resolution of the editor preview (export always renders at full quality).
+    @Published var previewQuality: PreviewQuality { didSet { defaults.set(previewQuality.rawValue, forKey: "previewQuality") } }
     /// Recording pill shows icons only (names appear as tooltips and in the menus).
     @Published var pillCompact: Bool { didSet { defaults.set(pillCompact, forKey: "pillCompact") } }
     /// Where the user dragged the pill (its centre, in screen coordinates);
@@ -97,7 +101,8 @@ final class AppSettings: ObservableObject {
             "playRecordingSounds": true,
             "highQualityCapture": true,
             "afterRecording": AfterRecordingAction.openEditor.rawValue,
-            "useLastStyleForNewProjects": false,
+            // New recordings start with the style you last used (unless a start preset is chosen).
+            "useLastStyleForNewProjects": true,
             "showInDock": true,
         ])
         projectsFolderPath = defaults.string(forKey: "projectsFolderPath") ?? moviesDefault
@@ -114,6 +119,8 @@ final class AppSettings: ObservableObject {
         afterRecording = AfterRecordingAction(rawValue: defaults.string(forKey: "afterRecording") ?? "") ?? .openEditor
         defaultPresetName = defaults.string(forKey: "defaultPresetName")
         useLastStyleForNewProjects = defaults.bool(forKey: "useLastStyleForNewProjects")
+        copyExportToClipboard = defaults.bool(forKey: "copyExportToClipboard")
+        previewQuality = PreviewQuality(rawValue: defaults.integer(forKey: "previewQuality")) ?? .p1440
         pillCompact = defaults.bool(forKey: "pillCompact")
         if let saved = defaults.array(forKey: "pillCenter") as? [Double], saved.count == 2 {
             pillCenter = CGPoint(x: saved[0], y: saved[1])
@@ -198,4 +205,23 @@ enum PresetStore {
     static func sanitized(_ name: String) -> String {
         name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
     }
+}
+
+/// How sharp the editor preview is. Higher looks closer to the export but
+/// needs more work per frame; 720p is the light option for slower Macs.
+enum PreviewQuality: Int, CaseIterable, Identifiable {
+    case p720 = 720, p1080 = 1080, p1440 = 1440, p2160 = 2160
+    var id: Int { rawValue }
+    var shortSide: CGFloat { CGFloat(rawValue) }
+    var label: String {
+        switch self {
+        case .p720: return "720p (fastest)"
+        case .p1080: return "1080p"
+        case .p1440: return "1440p"
+        case .p2160: return "2160p (sharpest)"
+        }
+    }
+    var shortLabel: String { "\(rawValue)p" }
+    /// The light option keeps the cheaper scaling; the others scale like export does.
+    var highQualityScaling: Bool { self != .p720 }
 }

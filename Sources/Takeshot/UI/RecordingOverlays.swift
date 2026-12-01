@@ -156,7 +156,7 @@ private struct RecordingWidgetView: View {
         .padding(vertical ? .vertical : .horizontal, 14)
         .frame(width: vertical ? 60 : 286, height: vertical ? nil : 50)
         .fixedSize(horizontal: false, vertical: vertical)
-        .floatingSurface(Capsule())
+        .floatingSurface(Capsule(style: .continuous))
         .disabled(recorder.isBusy)
     }
 

@@ -41,6 +41,20 @@ final class RenderState: @unchecked Sendable {
         return CGSize(width: recordingSize.width * c.width, height: recordingSize.height * c.height)
     }
 
+    /// Zoom/pan blur strengths at source time `t`: those of the zoom whose
+    /// transition is happening around `t` (its own setting or the project
+    /// default), else the project defaults.
+    func cameraBlur(at t: Double) -> (zoom: Double, pan: Double) {
+        let style = project.style
+        // Camera transitions run a little before a zoom starts and after it ends.
+        let nearby = project.zoomRanges.filter { !$0.disabled && t >= $0.start - 1.2 && t <= $0.end + 1.5 }
+        let zoom = nearby.min { a, b in
+            func distance(_ z: ZoomRange) -> Double { t < z.start ? z.start - t : (t > z.end ? t - z.end : 0) }
+            return distance(a) < distance(b)
+        }
+        return (zoom?.zoomBlur ?? style.motionBlurZoom, zoom?.motionBlur ?? style.motionBlurPan)
+    }
+
     func canvasSize(shortSide: CGFloat) -> CGSize {
         FrameGeometry.canvasSize(style: project.style, sourceSize: croppedSourceSize, shortSide: shortSide)
     }
@@ -51,6 +65,27 @@ final class RenderState: @unchecked Sendable {
 
     /// Fraction 0...1 that a layout of `kind` is in effect at source time t,
     /// with short eased transitions at range edges.
+    /// `cameraFill` of the Camera-only layout shown at `t` (0 if none).
+    func cameraOnlyFill(at t: Double) -> Double {
+        project.layouts
+            .filter { $0.kind == .cameraOnly && t >= $0.start - 0.001 && t <= $0.end + 0.001 }
+            .map(\.cameraFill).max() ?? 0
+    }
+
+    /// Cursor size multiplier at source time t from `Project.cursorSizes`,
+    /// eased in and out over a quarter second.
+    func cursorSizeMultiplier(at t: Double) -> Double {
+        var m = 1.0
+        for r in project.cursorSizes where t >= r.start - 0.25 && t <= r.end + 0.25 {
+            let ramp = 0.25
+            let a = min(1, max(0, (t - (r.start - ramp)) / ramp))
+            let b = min(1, max(0, ((r.end + ramp) - t) / ramp))
+            let v = min(a, b)
+            m *= 1 + (r.scale - 1) * v * v * (3 - 2 * v)
+        }
+        return m
+    }
+
     func layoutAmount(_ kind: LayoutKind, at t: Double) -> Double {
         var amount = 0.0
         for r in project.layouts where r.kind == kind && t >= r.start - 0.001 && t <= r.end + 0.001 {
@@ -88,7 +123,8 @@ final class FrameRenderer: @unchecked Sendable {
     // MARK: - Entry point
 
     func render(state: RenderState, outputTime: Double, screen: CIImage?, camera: CIImage?, cameraMask: CIImage?,
-                cameraFocus: CGPoint? = nil, canvas: CGSize, highQuality: Bool) -> CIImage {
+                backgroundFrame: CIImage? = nil,
+                cameraFocus: CGPoint? = nil, canvas: CGSize, highQuality: Bool, transparent: Bool = false) -> CIImage {
         let style = state.project.style
         let H = canvas.height
         let canvasRect = CGRect(origin: .zero, size: canvas)
@@ -97,14 +133,16 @@ final class FrameRenderer: @unchecked Sendable {
         let t = state.clipMap.sourceTime(atOutput: outputTime)
         let clip = state.clipMap.clip(atOutput: outputTime)
 
-        var output = background(style: style, canvas: canvas)
+        var output = transparent ? CIImage(color: .clear).cropped(to: canvasRect) : style.backgroundType == .video
+            ? (backgroundFrame.map { videoBackground($0, style: style, canvas: canvas) } ?? background(style: style, canvas: canvas))
+            : background(style: style, canvas: canvas)
 
         let cameraOnly = state.project.hasCameraVideo && camera != nil ? state.layoutAmount(.cameraOnly, at: t) : 0
         let screenOnly = state.layoutAmount(.screenOnly, at: t)
         let side = state.project.hasCameraVideo && camera != nil ? state.layoutAmount(.sideBySide, at: t) : 0
 
         let normal = state.geometry(canvas: canvas)
-        let geo: FrameGeometry
+        var geo: FrameGeometry
         var cardRect = normal.card
         var contentRect = normal.content
         if side > 0 {
@@ -117,17 +155,59 @@ final class FrameRenderer: @unchecked Sendable {
         }
 
         let (scale, focal) = state.viewport.state(at: t)
-        let viewport = ViewportTrack.viewportRect(scale: scale, focal: focal)
+        var viewport = ViewportTrack.viewportRect(scale: scale, focal: focal)
+        /// Zoom applied inside the frame (1 when the whole scene is zoomed instead).
+        var contentScale = scale
+        let blur = state.cameraBlur(at: t)
+        /// Set when the whole scene is zoomed: where the zoom centres on the canvas
+        /// (top-left coordinates) and the frame's unzoomed content width.
+        var sceneZoom: (focus: CGPoint, contentWidth: CGFloat)?
+        /// The whole-scene zoom's camera move, in CI space (identity otherwise).
+        var sceneTransform = CGAffineTransform.identity
+        if style.zoomWholeScene, scale > 1.0001 {
+            // Move a camera over the whole scene: the canvas window around the
+            // zoom's focus (kept inside the canvas, so no empty edges) fills the
+            // frame. The layout is enlarged rather than the finished image, so the
+            // recording is still drawn straight from its full-resolution source.
+            let s = CGFloat(scale)
+            let focus = CGPoint(x: contentRect.minX + viewport.midX * contentRect.width,
+                                y: contentRect.minY + viewport.midY * contentRect.height)
+            let window = CGSize(width: canvas.width / s, height: canvas.height / s)
+            let origin = CGPoint(x: min(max(focus.x - window.width / 2, 0), canvas.width - window.width),
+                                 y: min(max(focus.y - window.height / 2, 0), canvas.height - window.height))
+            func z(_ r: CGRect) -> CGRect {
+                CGRect(x: (r.minX - origin.x) * s, y: (r.minY - origin.y) * s, width: r.width * s, height: r.height * s)
+            }
+            sceneZoom = (CGPoint(x: (focus.x - origin.x) * s, y: (focus.y - origin.y) * s), contentRect.width)
+            cardRect = z(cardRect)
+            contentRect = z(contentRect)
+            geo = FrameGeometry(zooming: geo, scale: s, origin: origin)
+            viewport = CGRect(x: 0, y: 0, width: 1, height: 1)
+            contentScale = 1
+            // Background: same camera move (CI space is y-up).
+            let originUp = CGPoint(x: origin.x, y: H - origin.y - window.height)
+            sceneTransform = CGAffineTransform(translationX: -originUp.x, y: -originUp.y)
+                .concatenating(CGAffineTransform(scaleX: s, y: s))
+            output = output.transformed(by: sceneTransform).cropped(to: canvasRect)
+        }
         let crop = style.cropRect
         let screenAlpha = 1 - cameraOnly
 
         // Screen card
         if let screen, screenAlpha > 0.001 {
-            let card = renderCard(state: state, screen: screen, t: t, viewport: viewport, scale: scale,
+            let card = renderCard(state: state, screen: screen, t: t, viewport: viewport, scale: contentScale,
+                                  blur: sceneZoom == nil ? blur : (0, 0),
                                   cardRect: cardRect, contentRect: contentRect, geo: geo, canvas: canvas, highQuality: highQuality)
-            let shadow = shadowLayer(rect: flip(cardRect), radius: geo.cornerRadius, style: style, unit: geo.unit)
+            // A device frame is drawn once at the unzoomed size and moved with the scene.
+            let device = side < 0.001 ? deviceLayer(normal, style: style, canvas: canvas)?.transformed(by: sceneTransform) : nil
+            let bezel = device == nil ? 0 : DeviceChrome.bezel(geo.device, card: flip(cardRect))
+            let shadow = shadowLayer(rect: flip(cardRect).insetBy(dx: -bezel, dy: -bezel), radius: geo.cornerRadius + bezel, style: style, unit: geo.unit)
             output = applyAlpha(shadow, screenAlpha).composited(over: output)
+            if let device { output = applyAlpha(device, screenAlpha).composited(over: output) }
             output = applyAlpha(card, screenAlpha).composited(over: output)
+            if device != nil, geo.device == .phone {
+                output = applyAlpha(DeviceChrome.phoneIsland(card: flip(cardRect)), screenAlpha).composited(over: output)
+            }
 
             // Cursor + click effects, mapped through the same viewport.
             let hideCursor = style.hideCursor || (clip?.hideCursor ?? false)
@@ -149,6 +229,13 @@ final class FrameRenderer: @unchecked Sendable {
                     }
                 }
             }
+        }
+
+        // Whole-scene zoom: the camera moves over everything drawn so far, so the
+        // motion blur applies to the whole scene (background included).
+        if let sceneZoom {
+            output = sceneMotionBlur(output, state: state, t: t, scale: scale, focus: sceneZoom.focus,
+                                     contentWidth: sceneZoom.contentWidth, blur: blur, canvas: canvas)
         }
 
         // Camera
@@ -184,7 +271,133 @@ final class FrameRenderer: @unchecked Sendable {
             }
         }
 
+        // Brand: logo in a corner, then the intro/outro title cards over everything.
+        if let logo = brandLogo(style.logoPath), style.logoOpacity > 0.001 {
+            output = logoLayer(logo, style: style, canvas: canvas, unit: normal.unit).composited(over: output)
+        }
+        let total = state.clipMap.outputDuration
+        let intro = (!style.introTitle.isEmpty || !style.introSubtitle.isEmpty) ? min(style.introDuration, total) : 0
+        let outro = (!style.outroTitle.isEmpty || !style.outroSubtitle.isEmpty) ? min(style.outroDuration, total) : 0
+        let fade = 0.4
+        if intro > 0, outputTime < intro {
+            let alpha = min(1, max(0, (intro - outputTime) / fade))
+            if let card = titleCard(title: style.introTitle, subtitle: style.introSubtitle, style: style, canvas: canvas) {
+                output = applyAlpha(CIImage(cgImage: card), alpha).composited(over: output)
+            }
+        } else if outro > 0, outputTime > total - outro {
+            let alpha = min(1, max(0, (outputTime - (total - outro)) / fade))
+            if let card = titleCard(title: style.outroTitle, subtitle: style.outroSubtitle, style: style, canvas: canvas) {
+                output = applyAlpha(CIImage(cgImage: card), alpha).composited(over: output)
+            }
+        }
+
         return output.cropped(to: canvasRect)
+    }
+
+    // MARK: - Device frame and brand
+
+    private var deviceCache: [String: CGImage] = [:]
+    private var logoCache: [String: CGImage] = [:]
+    private var titleCardCache: [String: CGImage] = [:]
+
+    /// The device frame for the unzoomed layout, in CI space.
+    private func deviceLayer(_ geo: FrameGeometry, style: StyleConfig, canvas: CGSize) -> CIImage? {
+        guard geo.device != .none else { return nil }
+        let card = CGRect(x: geo.card.minX, y: canvas.height - geo.card.maxY, width: geo.card.width, height: geo.card.height)
+        let local = CGRect(origin: .zero, size: card.size)
+        let key = "\(geo.device.rawValue)|\(Int(card.width))x\(Int(card.height))|\(Int(geo.cornerRadius))|\(style.deviceColorHex)"
+        lock.lock()
+        var cached = deviceCache[key]
+        lock.unlock()
+        var origin = CGPoint.zero
+        if cached == nil {
+            guard let (image, o) = DeviceChrome.image(geo.device, card: local, screenRadius: geo.cornerRadius, colorHex: style.deviceColorHex) else { return nil }
+            cached = image
+            lock.lock()
+            if deviceCache.count > 16 { deviceCache.removeAll() }
+            deviceCache[key] = image
+            deviceOrigins[key] = o
+            lock.unlock()
+        }
+        lock.lock()
+        origin = deviceOrigins[key] ?? .zero
+        lock.unlock()
+        guard let cached else { return nil }
+        return CIImage(cgImage: cached).transformed(by: CGAffineTransform(translationX: card.minX + origin.x, y: card.minY + origin.y))
+    }
+    private var deviceOrigins: [String: CGPoint] = [:]
+
+    private func brandLogo(_ path: String?) -> CGImage? {
+        guard let path, !path.isEmpty else { return nil }
+        lock.lock()
+        if let cached = logoCache[path] { lock.unlock(); return cached }
+        lock.unlock()
+        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                                                          kCGImageSourceThumbnailMaxPixelSize: 1600,
+                                                                          kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary)
+        else { return nil }
+        lock.lock()
+        logoCache[path] = image
+        lock.unlock()
+        return image
+    }
+
+    private func logoLayer(_ logo: CGImage, style: StyleConfig, canvas: CGSize, unit: CGFloat) -> CIImage {
+        let short = min(canvas.width, canvas.height)
+        let w = short * CGFloat(style.logoSize)
+        let s = w / CGFloat(max(1, logo.width))
+        let h = CGFloat(logo.height) * s
+        let margin = 36 * unit
+        let x: CGFloat, y: CGFloat
+        switch style.logoCorner {
+        case .topLeft: x = margin; y = canvas.height - margin - h
+        case .bottomLeft: x = margin; y = margin
+        case .bottomRight: x = canvas.width - margin - w; y = margin
+        case .topRight, .custom: x = canvas.width - margin - w; y = canvas.height - margin - h
+        }
+        let image = CIImage(cgImage: logo).transformed(by: CGAffineTransform(scaleX: s, y: s)
+            .concatenating(CGAffineTransform(translationX: x, y: y)), highQualityDownsample: true)
+        return applyAlpha(image, style.logoOpacity)
+    }
+
+    private func titleCard(title: String, subtitle: String, style: StyleConfig, canvas: CGSize) -> CGImage? {
+        let logo = style.titleCardShowsLogo ? brandLogo(style.logoPath) : nil
+        let key = "\(title)|\(subtitle)|\(style.titleCardColorHex)|\(style.titleCardTextHex)|\(logo == nil ? "" : style.logoPath ?? "")|\(Int(canvas.width))x\(Int(canvas.height))"
+        lock.lock()
+        if let cached = titleCardCache[key] { lock.unlock(); return cached }
+        lock.unlock()
+        let image = RenderAssets.titleCard(size: canvas, title: title, subtitle: subtitle, backgroundHex: style.titleCardColorHex,
+                                           textHex: style.titleCardTextHex, logo: logo)
+        lock.lock()
+        if titleCardCache.count > 8 { titleCardCache.removeAll() }
+        titleCardCache[key] = image
+        lock.unlock()
+        return image
+    }
+
+    /// Camera motion blur for a whole-scene zoom. Same strength as the in-frame
+    /// zoom's blur: measured against the unzoomed content width, so a zoom
+    /// level of s doesn't make it s² times stronger.
+    private func sceneMotionBlur(_ image: CIImage, state: RenderState, t: Double, scale: Double, focus: CGPoint,
+                                 contentWidth: CGFloat, blur: (zoom: Double, pan: Double), canvas: CGSize) -> CIImage {
+        let rect = CGRect(origin: .zero, size: canvas)
+        let (dScale, dFocal) = state.viewport.derivative(at: t)
+        let shutter = 0.5 / 60
+        var img = image
+        let panLength = hypot(dFocal.dx, dFocal.dy) * Double(contentWidth) * scale * shutter * blur.pan
+        if panLength > 1.5 {
+            img = img.clampedToExtent()
+                .applyingFilter("CIMotionBlur", parameters: [kCIInputRadiusKey: min(panLength, 24), kCIInputAngleKey: atan2(dFocal.dy, -dFocal.dx)])
+                .cropped(to: rect)
+        }
+        let zoomLength = abs(dScale) / max(1, scale) * shutter * Double(contentWidth) * 0.25 * blur.zoom
+        if zoomLength > 1.0 {
+            img = img.clampedToExtent()
+                .applyingFilter("CIZoomBlur", parameters: [kCIInputCenterKey: CIVector(x: focus.x, y: canvas.height - focus.y), "inputAmount": min(zoomLength, 8)])
+                .cropped(to: rect)
+        }
+        return img
     }
 
     private func pointIn(contentRect: CGRect, recordingPoint p: CGPoint, crop: CGRect, viewport: CGRect) -> CGPoint {
@@ -198,6 +411,7 @@ final class FrameRenderer: @unchecked Sendable {
     // MARK: - Screen card
 
     private func renderCard(state: RenderState, screen: CIImage, t: Double, viewport: CGRect, scale: Double,
+                            blur: (zoom: Double, pan: Double),
                             cardRect: CGRect, contentRect: CGRect, geo: FrameGeometry, canvas: CGSize, highQuality: Bool) -> CIImage {
         let style = state.project.style
         let H = canvas.height
@@ -231,13 +445,13 @@ final class FrameRenderer: @unchecked Sendable {
         // real camera, rather than smearing whole transitions.
         let shutter = 0.5 / 60
         let panSpeedPx = hypot(dFocal.dx, dFocal.dy) * Double(content.width) * scale
-        let panLength = panSpeedPx * shutter * style.motionBlurPan
+        let panLength = panSpeedPx * shutter * blur.pan
         if panLength > 1.5 {
             img = img.clampedToExtent()
                 .applyingFilter("CIMotionBlur", parameters: [kCIInputRadiusKey: min(panLength, 24), kCIInputAngleKey: atan2(dFocal.dy, -dFocal.dx)])
                 .cropped(to: content)
         }
-        let zoomLength = abs(dScale) / max(1, scale) * shutter * Double(content.width) * 0.25 * style.motionBlurZoom
+        let zoomLength = abs(dScale) / max(1, scale) * shutter * Double(content.width) * 0.25 * blur.zoom
         if zoomLength > 1.0 {
             let centerTL = pointIn(contentRect: contentRect, recordingPoint: CGPoint(x: crop.minX + (viewport.midX) * crop.width, y: crop.minY + viewport.midY * crop.height), crop: crop, viewport: viewport)
             img = img.clampedToExtent()
@@ -325,15 +539,16 @@ final class FrameRenderer: @unchecked Sendable {
         return shape.transformed(by: offset).applyingGaussianBlur(sigma: sigma)
     }
 
+    /// A `color` rounded rectangle with Apple's continuous corners (see
+    /// `ContinuousCorners`); circles and capsules stay perfectly round.
     private func roundedRectMask(_ rect: CGRect, radius: CGFloat, color: CIColor = CIColor(red: 1, green: 1, blue: 1)) -> CIImage {
+        let solid = CIImage(color: color).cropped(to: rect)
         let r = max(0, min(radius, min(rect.width, rect.height) / 2))
-        guard let filter = CIFilter(name: "CIRoundedRectangleGenerator") else {
-            return CIImage(color: color).cropped(to: rect)
-        }
-        filter.setValue(CIVector(cgRect: rect), forKey: "inputExtent")
-        filter.setValue(r, forKey: "inputRadius")
-        filter.setValue(color, forKey: "inputColor")
-        return filter.outputImage ?? CIImage(color: color).cropped(to: rect)
+        guard r >= 0.5, let mask = ContinuousCorners.mask(rect: rect, radius: r) else { return solid }
+        return solid.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputBackgroundImageKey: CIImage.empty(),
+            kCIInputMaskImageKey: mask,
+        ]).cropped(to: rect)
     }
 
     private func applyAlpha(_ image: CIImage, _ alpha: Double) -> CIImage {
@@ -352,9 +567,11 @@ final class FrameRenderer: @unchecked Sendable {
         switch style.cursorStyle {
         case .touch:
             cursor = RenderAssets.touchCursor
+        case .dot:
+            cursor = dotCursor(style.cursorColorHex)
         case .arrow:
             cursor = state.defaultArrow
-        case .recorded:
+        case .recorded, .highlight:
             if let id = state.cursor.shapeID(at: t), let img = state.cursorImages[id] {
                 cursor = img
             } else {
@@ -362,7 +579,8 @@ final class FrameRenderer: @unchecked Sendable {
             }
         }
         let press = style.clickEffect.press ? state.cursor.pressAmount(at: t) : 0
-        let pointsToCanvas = state.pixelsPerPoint * canvasPerSourcePx * CGFloat(style.cursorSize) * CGFloat(1 - 0.18 * press)
+        let sizeScale = CGFloat(style.cursorSize * state.cursorSizeMultiplier(at: t))
+        let pointsToCanvas = state.pixelsPerPoint * canvasPerSourcePx * sizeScale * CGFloat(1 - 0.18 * press)
         let targetW = cursor.size.width * pointsToCanvas
         let imgW = CGFloat(cursor.image.width)
         guard imgW > 0, targetW > 0.5 else { return nil }
@@ -374,7 +592,7 @@ final class FrameRenderer: @unchecked Sendable {
         var img = CIImage(cgImage: cursor.image)
         var transform = CGAffineTransform(translationX: -hx, y: -hy)
         transform = transform.concatenating(CGAffineTransform(scaleX: s, y: s))
-        let tilt = style.cursorStyle == .touch ? 0 : state.cursor.tiltDegrees(at: t)
+        let tilt = style.cursorStyle == .touch || style.cursorStyle == .dot ? 0 : state.cursor.tiltDegrees(at: t)
         if abs(tilt) > 0.05 {
             transform = transform.concatenating(CGAffineTransform(rotationAngle: CGFloat(tilt * .pi / 180)))
         }
@@ -390,7 +608,43 @@ final class FrameRenderer: @unchecked Sendable {
         if length > 2 {
             img = img.applyingFilter("CIMotionBlur", parameters: [kCIInputRadiusKey: min(length, 30), kCIInputAngleKey: atan2(-v.dy, v.dx)])
         }
+        if style.cursorStyle == .highlight {
+            // A soft glow centred on the hotspot.
+            let (r, g, b) = hexComponents(style.cursorColorHex)
+            let radius = max(8, targetW * 1.5)
+            let glow = CIFilter(name: "CIRadialGradient", parameters: [
+                "inputCenter": CIVector(cgPoint: p),
+                "inputRadius0": radius * 0.15,
+                "inputRadius1": radius,
+                "inputColor0": CIColor(red: r, green: g, blue: b, alpha: 0.55),
+                "inputColor1": CIColor(red: r, green: g, blue: b, alpha: 0),
+            ])?.outputImage?.cropped(to: CGRect(x: p.x - radius, y: p.y - radius, width: radius * 2, height: radius * 2))
+            if let glow { img = img.composited(over: glow) }
+        }
         return img
+    }
+
+    private var dotCache: [String: CursorImage] = [:]
+
+    /// A solid dot with a thin white rim, in the cursor colour.
+    private func dotCursor(_ hex: String) -> CursorImage {
+        lock.lock()
+        if let cached = dotCache[hex] { lock.unlock(); return cached }
+        lock.unlock()
+        let px = 96
+        let ctx = CGContext(data: nil, width: px, height: px, bitsPerComponent: 8, bytesPerRow: 0, space: srgb,
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        let rect = CGRect(x: 6, y: 6, width: px - 12, height: px - 12)
+        ctx.setFillColor(CGColor.fromHex(hex))
+        ctx.fillEllipse(in: rect)
+        ctx.setStrokeColor(CGColor(gray: 1, alpha: 0.95))
+        ctx.setLineWidth(5)
+        ctx.strokeEllipse(in: rect.insetBy(dx: 2.5, dy: 2.5))
+        let dot = CursorImage(image: ctx.makeImage()!, hotSpot: CGPoint(x: 8, y: 8), size: CGSize(width: 16, height: 16))
+        lock.lock()
+        dotCache[hex] = dot
+        lock.unlock()
+        return dot
     }
 
     private func rippleLayer(at p: CGPoint, progress: Double, size: CGFloat, colorHex: String, alpha: Double) -> CIImage {
@@ -437,7 +691,7 @@ final class FrameRenderer: @unchecked Sendable {
         case .portrait: aspect = 9.0 / 16
         }
         let zoomProgress = min(1, max(0, (scale - 1) / max(0.01, state.maxZoomScale - 1)))
-        let sizeFactor = 1 + (style.cameraScaleDuringZoom - 1) * zoomProgress
+        let sizeFactor = style.cameraResizesWithZoom ? 1 + (style.cameraScaleDuringZoom - 1) * zoomProgress : 1
         let base = CGFloat(style.cameraSize * sizeFactor) * short
         let bw = base * sqrt(aspect), bh = base / sqrt(aspect)
         let margin = 0.035 * short
@@ -455,13 +709,19 @@ final class FrameRenderer: @unchecked Sendable {
         var radius = CGFloat(style.cameraRoundness) * min(bw, bh) / 2
 
         if side > 0 {
-            let sideRect = geo.sideCameraRect(style: style)
+            // The slot beside the shrunk card: from the side-by-side layout (`geo` is
+            // the normal one, whose full-width area left the camera no room).
+            let sideGeo = state.geometry(canvas: canvas, sideBySide: true)
+            let sideRect = sideGeo.sideCameraRect(style: style)
             rect = rect.lerp(to: sideRect, CGFloat(side))
-            radius += (geo.cornerRadius - radius) * CGFloat(side)
+            radius += (sideGeo.cornerRadius - radius) * CGFloat(side)
         }
         if cameraOnly > 0 {
-            rect = rect.lerp(to: geo.available, CGFloat(cameraOnly))
-            radius += (geo.cornerRadius - radius) * CGFloat(cameraOnly)
+            // From the framed card (fill 0) up to the whole canvas, edge to edge (fill 1).
+            let fill = CGFloat(min(1, max(0, state.cameraOnlyFill(at: t))))
+            let goal = geo.available.lerp(to: CGRect(origin: .zero, size: canvas), fill)
+            rect = rect.lerp(to: goal, CGFloat(cameraOnly))
+            radius += (geo.cornerRadius * (1 - fill) - radius) * CGFloat(cameraOnly)
         }
         let target = flip(rect)
 
@@ -510,13 +770,30 @@ final class FrameRenderer: @unchecked Sendable {
         if !removed && style.cameraBorderWidth > 0 {
             let bwPx = CGFloat(style.cameraBorderWidth) * geo.unit
             let outer = target.insetBy(dx: -bwPx, dy: -bwPx)
-            result = roundedRectMask(outer, radius: radius + bwPx, color: CIColor(red: 1, green: 1, blue: 1, alpha: 0.95)).composited(over: result)
+            result = roundedRectMask(outer, radius: radius + bwPx, color: CIColor.fromHex(style.cameraBorderColorHex)).composited(over: result)
         }
         result = placed.composited(over: result)
         return applyAlpha(result, alpha)
     }
 
     // MARK: - Background
+
+    /// A background video frame, aspect-filled into the canvas (and blurred if set).
+    private func videoBackground(_ frame: CIImage, style: StyleConfig, canvas: CGSize) -> CIImage {
+        let rect = CGRect(origin: .zero, size: canvas)
+        let e = frame.extent
+        guard e.width > 0, e.height > 0 else { return CIImage(color: .black).cropped(to: rect) }
+        let fill = max(canvas.width / e.width, canvas.height / e.height)
+        var image = frame.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY)
+            .concatenating(CGAffineTransform(scaleX: fill, y: fill))
+            .concatenating(CGAffineTransform(translationX: (canvas.width - e.width * fill) / 2, y: (canvas.height - e.height * fill) / 2)))
+            .cropped(to: rect)
+        if style.backgroundBlur > 0.001 {
+            let sigma = style.backgroundBlur * 40 * Double(min(canvas.width, canvas.height)) / 1080
+            image = image.clampedToExtent().applyingGaussianBlur(sigma: sigma).cropped(to: rect)
+        }
+        return image
+    }
 
     func background(style: StyleConfig, canvas: CGSize) -> CIImage {
         let key = "\(style.backgroundType.rawValue)|\(style.wallpaperPath ?? "")|\(style.gradient.startHex)|\(style.gradient.endHex)|\(style.gradient.angle)|\(style.backgroundColorHex)|\(style.backgroundImagePath ?? "")|\(style.backgroundBlur)|\(Int(canvas.width))x\(Int(canvas.height))"
@@ -532,10 +809,12 @@ final class FrameRenderer: @unchecked Sendable {
         switch style.backgroundType {
         case .color:
             image = CIImage(color: CIColor.fromHex(style.backgroundColorHex)).cropped(to: rect)
-        case .gradient:
+        case .gradient, .video:
+            // A video background draws its frames in `render`; this is the
+            // fallback while no frame is available.
             image = gradientImage(style.gradient, canvas: canvas)
         case .wallpaper, .image:
-            let path = style.backgroundType == .wallpaper ? (style.wallpaperPath ?? Wallpaper.all.first?.path) : style.backgroundImagePath
+            let path = style.backgroundType == .wallpaper ? Wallpaper.resolvedPath(style.wallpaperPath) : style.backgroundImagePath
             if let path, let loaded = CIImage(contentsOf: URL(fileURLWithPath: path), options: [.applyOrientationProperty: true]) {
                 let fill = max(canvas.width / loaded.extent.width, canvas.height / loaded.extent.height)
                 let w = loaded.extent.width * fill, h = loaded.extent.height * fill

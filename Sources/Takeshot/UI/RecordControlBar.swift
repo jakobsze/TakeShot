@@ -248,6 +248,8 @@ final class RecorderViewModel: ObservableObject {
                 if settings.showRecordingWidget {
                     RecordingWidget.show(recorder: self, displayID: displayID)
                 }
+                // Make sure the controls that just appeared aren't recorded.
+                await session.refreshExclusions()
                 elapsedTimer?.invalidate()
                 let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
                     MainActor.assumeIsolated {
@@ -419,6 +421,30 @@ struct RecordControlBar: View {
                         if recorder.isRecording || recorder.canStartRecording { recorder.toggleRecording() }
                     case .togglePause: recorder.togglePause()
                     case .cancel: recorder.cancelRecording()
+                    }
+                }
+                URLCommands.handler = { command, params in
+                    switch command {
+                    case .record:
+                        guard !recorder.isRecording else { return }
+                        switch params["source"] {
+                        case "window": recorder.recordWindowFromMenu()
+                        case "area": recorder.pickArea(startImmediately: true)
+                        case "display": recorder.recordDisplayFromMenu()
+                        default: if recorder.canStartRecording { recorder.toggleRecording() } else { recorder.recordDisplayFromMenu() }
+                        }
+                    case .stop: if recorder.isRecording { recorder.toggleRecording() }
+                    case .toggle: if recorder.isRecording || recorder.canStartRecording { recorder.toggleRecording() }
+                    case .pause: if recorder.isRecording && !recorder.isPaused { recorder.togglePause() }
+                    case .resume: if recorder.isRecording && recorder.isPaused { recorder.togglePause() }
+                    case .cancel: if recorder.isRecording { recorder.cancelRecording() }
+                    case .recordings: openWindow(id: "projects"); NSApp.activate(ignoringOtherApps: true)
+                    case .openFolder: NSWorkspace.shared.open(AppSettings.shared.projectsFolder)
+                    case .openLast:
+                        if let latest = ProjectPaths.latestProjectFolder() {
+                            openWindow(value: latest)
+                            NSApp.activate(ignoringOtherApps: true)
+                        }
                     }
                 }
                 recorder.updateCameraPreview()
@@ -667,7 +693,7 @@ struct RecordControlBar: View {
         }
         .padding(.horizontal, vertical ? 8 : 12)
         .padding(.vertical, vertical ? 12 : 8)
-        .floatingSurface(Capsule())
+        .floatingSurface(Capsule(style: .continuous))
     }
 
     @ViewBuilder
@@ -831,7 +857,7 @@ private extension View {
     func sourceHighlight(_ selected: Bool) -> some View {
         padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .background(Capsule().fill(selected ? Color.accentColor.opacity(0.22) : .clear))
-            .overlay(Capsule().strokeBorder(selected ? Color.accentColor.opacity(0.5) : .clear, lineWidth: 1))
+            .background(Capsule(style: .continuous).fill(selected ? Color.accentColor.opacity(0.22) : .clear))
+            .overlay(Capsule(style: .continuous).strokeBorder(selected ? Color.accentColor.opacity(0.5) : .clear, lineWidth: 1))
     }
 }

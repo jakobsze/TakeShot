@@ -93,7 +93,11 @@ private struct EditorContentView: View {
     @State private var presetNames: [String] = PresetStore.names()
 
     var body: some View {
-        HSplitView {
+        // A fixed-width inspector beside the editor. With a resizable
+        // HSplitView, redraws of the left side (e.g. dragging on the timeline)
+        // re-proposed the inspector a width that didn't match its actual pane,
+        // and its form stayed laid out wider than what was visible.
+        HStack(spacing: 0) {
                 VStack(spacing: 0) {
                     PreviewArea(model: model)
                         .padding(14)
@@ -104,11 +108,13 @@ private struct EditorContentView: View {
                     EditorTimeline(model: model)
                         .frame(height: 254)
                 }
-                .frame(minWidth: 620)
+                .frame(minWidth: 620, maxWidth: .infinity)
                 .background(Color(nsColor: .underPageBackgroundColor))
 
+                Divider()
+
                 InspectorPanel(model: model, tab: $inspectorTab)
-                    .frame(minWidth: 300, idealWidth: 340, maxWidth: 440)
+                    .frame(width: 400)
         }
         .frame(minWidth: 1080, minHeight: 700)
         .navigationTitle(model.project.name)
@@ -122,9 +128,63 @@ private struct EditorContentView: View {
             if selection != nil { inspectorTab = .selection }
         }
         .onAppear {
+            // macOS gives the first text field (a slider's value) the typing
+            // cursor when the window opens, which would swallow Space and the
+            // arrow keys; start with nothing focused instead.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                for window in NSApp.windows where window.firstResponder is NSText {
+                    window.makeFirstResponder(nil)
+                }
+            }
+            // Dev hook: TAKESHOT_TEST_COLOR_CYCLE=1 changes the background colour
+            // 20 times, like dragging in the colour picker (layout-jump check).
+            if ProcessInfo.processInfo.environment["TAKESHOT_TEST_COLOR_CYCLE"] == "1" {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    // TAKESHOT_TEST_SLIDER_DRAG="x,y,dx" (points from the window's top-left):
+                    // drags whatever control is there with in-app mouse events (no
+                    // Accessibility needed), to reproduce layout glitches during drags.
+                    if let spec = ProcessInfo.processInfo.environment["TAKESHOT_TEST_SLIDER_DRAG"],
+                       let window = NSApp.windows.filter({ $0.isVisible }).max(by: { $0.frame.width < $1.frame.width }) {
+                        let v = spec.split(separator: ",").compactMap { Double($0) }
+                        let h = window.frame.height
+                        func event(_ type: NSEvent.EventType, _ x: Double) -> NSEvent? {
+                            NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: h - v[1]), modifierFlags: [],
+                                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                               context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+                        }
+                        if v.count == 3 {
+                            window.makeKeyAndOrderFront(nil)
+                            if let down = event(.leftMouseDown, v[0]) { NSApp.postEvent(down, atStart: false) }
+                            for i in 1...40 {
+                                try? await Task.sleep(nanoseconds: 50_000_000)
+                                if let drag = event(.leftMouseDragged, v[0] + v[2] * Double(i) / 40) { NSApp.postEvent(drag, atStart: false) }
+                            }
+                            if let up = event(.leftMouseUp, v[0] + v[2]) { NSApp.postEvent(up, atStart: false) }
+                        }
+                        return
+                    }
+                    let blurOnly = ProcessInfo.processInfo.environment["TAKESHOT_TEST_BLUR_CYCLE"] == "1"
+                    for i in 0..<20 {
+                        if blurOnly {
+                            // Like dragging the Blur slider.
+                            model.updateStyle("test-cycle") { $0.backgroundBlur = 0.3 + Double(i) * 0.01 }
+                            try? await Task.sleep(nanoseconds: 150_000_000)
+                            continue
+                        }
+                        let hex = String(format: "%02X%02X%02X", 40 + i * 9, 120, 200 - i * 7)
+                        model.updateStyle("test-cycle") { $0.backgroundType = .color; $0.backgroundColorHex = hex }
+                        try? await Task.sleep(nanoseconds: 150_000_000)
+                    }
+                }
+            }
             model.runLiveRefreshSelfTest()
             model.runMultiSelectSelfTest()
             if let raw = ProcessInfo.processInfo.environment["TAKESHOT_EDITOR_TAB"], let t = InspectorTab(rawValue: raw) { inspectorTab = t }
+            // TAKESHOT_TEST_HOVER=<seconds>: hover-preview that time, as if the mouse were over the timeline there.
+            if let raw = ProcessInfo.processInfo.environment["TAKESHOT_TEST_HOVER"], let t = Double(raw) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { model.previewHover(at: t) }
+            }
             if !didAutoExport, ProcessInfo.processInfo.environment["TAKESHOT_AUTO_EXPORT"] == "1" {
                 didAutoExport = true
                 let dest = model.folder.appendingPathComponent("export.\(model.project.export.format.fileExtension)")
@@ -165,7 +225,7 @@ private struct EditorContentView: View {
                 Text(busy).font(.callout)
             }
             .padding(.horizontal, 14).padding(.vertical, 8)
-            .background(.regularMaterial, in: Capsule())
+            .background(.regularMaterial, in: Capsule(style: .continuous))
             .shadow(color: .black.opacity(0.15), radius: 8, y: 2)
             .padding(.top, 12)
         } else if let error = model.errorMessage {
@@ -180,7 +240,7 @@ private struct EditorContentView: View {
                 .buttonStyle(.borderless)
             }
             .padding(.horizontal, 14).padding(.vertical, 8)
-            .background(.regularMaterial, in: Capsule())
+            .background(.regularMaterial, in: Capsule(style: .continuous))
             .shadow(color: .black.opacity(0.15), radius: 8, y: 2)
             .padding(.top, 12)
             .task(id: error) {
@@ -214,13 +274,23 @@ private struct EditorContentView: View {
                     .help("Redo (⇧⌘Z)")
             }
 
-            Picker(selection: styleBinding(model, \.aspectRatio)) {
-                ForEach(AspectRatioOption.allCases, id: \.self) { Text($0.label).tag($0) }
+            // A menu with the current choice as its title: on newer macOS a
+            // toolbar picker drew an empty field instead of "Auto".
+            Menu {
+                Picker("Aspect Ratio", selection: styleBinding(model, \.aspectRatio)) {
+                    ForEach(AspectRatioOption.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
             } label: {
-                Label("Aspect Ratio", systemImage: "aspectratio")
+                Label(model.project.style.aspectRatio.shortLabel, systemImage: "aspectratio")
+                    .labelStyle(.titleAndIcon)
+                    .monospacedDigit()
             }
-            .pickerStyle(.menu)
+            .labelStyle(.titleAndIcon)
+            .fixedSize()
             .help("Output aspect ratio")
+            .accessibilityLabel("Aspect ratio: \(model.project.style.aspectRatio.label)")
 
             Menu {
                 if presetNames.isEmpty {
@@ -289,9 +359,10 @@ private struct EditorContentView: View {
             .keyboardShortcut("e", modifiers: .command)
             .help("Export (⌘E)")
         }
-        // Last, so it sits at the far right of the toolbar.
+        // Last, so it sits at the far right of the toolbar. A native button like
+        // Export, so it gets the same shape; only the colour and icon differ.
         ToolbarItem(placement: .primaryAction) {
-            CoffeeButton(compact: true)
+            CoffeeToolbarButton()
         }
     }
 
@@ -318,6 +389,8 @@ private struct EditorContentView: View {
                 .toggleStyle(.button)
                 .help("Loop playback")
 
+            PreviewQualityMenu(model: model)
+
             Spacer()
 
             Button { model.splitAtPlayhead() } label: { Label("Split", systemImage: "scissors") }
@@ -327,6 +400,8 @@ private struct EditorContentView: View {
                 .keyboardShortcut("z", modifiers: [.option])
                 .help("Add zoom at playhead (⌥Z)")
             Menu {
+                Button("Caption") { model.addCaption() }
+                Divider()
                 ForEach(MaskKind.allCases, id: \.self) { kind in
                     Button(kind.label) { model.addMask(kind: kind) }
                 }
@@ -340,7 +415,7 @@ private struct EditorContentView: View {
                 Label("Add", systemImage: "plus.rectangle.on.rectangle")
             }
             .fixedSize()
-            .help("Add a mask or a camera layout at the playhead")
+            .help("Add a caption, a mask or a camera layout at the playhead")
 
             Button(role: .destructive) { deleteSelection() } label: { Image(systemName: "trash") }
                 .disabled(model.multiSelection.isEmpty)
@@ -375,7 +450,7 @@ private struct PreviewArea: View {
     var body: some View {
         PlayerLayerView(player: model.player)
             .aspectRatio(model.previewCanvas.width / max(1, model.previewCanvas.height), contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
@@ -452,5 +527,34 @@ struct EditorKeyMonitor: NSViewRepresentable {
         weak var view: NSView?
         var monitor: Any?
         init(onKey: @escaping (UInt16) -> Bool) { self.onKey = onKey }
+    }
+}
+
+/// Preview sharpness in the playback bar. Lower it if playback stutters; it
+/// never changes the exported video.
+private struct PreviewQualityMenu: View {
+    @ObservedObject var model: EditorModel
+    @ObservedObject private var settings = AppSettings.shared
+
+    var body: some View {
+        Menu {
+            Picker("Preview quality", selection: Binding(
+                get: { settings.previewQuality },
+                set: { quality in
+                    settings.previewQuality = quality
+                    Task { await model.rebuildComposition() }
+                })) {
+                ForEach(PreviewQuality.allCases) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.inline)
+            Divider()
+            Text("Only changes the preview. Exports always use full quality.")
+        } label: {
+            Label("Preview \(settings.previewQuality.shortLabel)", systemImage: "sparkles.tv")
+                .labelStyle(.titleAndIcon)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Preview quality: lower it if playback stutters. Exports are not affected.")
     }
 }

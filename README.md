@@ -1,8 +1,9 @@
 # Takeshot
 
-A free, local-only screen recorder and editor for macOS. Record your screen, a window or an area
+A free screen recorder and editor for macOS that works on your Mac. Record your screen, a window or an area
 with your camera and microphone, then turn it into a polished video with automatic zooms, a smooth
-cursor, a camera bubble, backgrounds and captions. Nothing is uploaded anywhere.
+cursor, a camera bubble, backgrounds and captions. Nothing is uploaded unless you click Upload, which sends the video
+straight to your own Google Drive or Dropbox.
 
 Takeshot is free. If it saves you time, you can support its development:
 
@@ -11,9 +12,11 @@ Takeshot is free. If it saves you time, you can support its development:
 - Record a display, a window or an area, with camera, microphone and system audio
 - Pause, resume, restart or discard while recording
 - Automatic zooms that follow your clicks, plus a smooth, resizable cursor
-- Camera bubble, wallpapers and gradients, rounded corners and shadows
-- On-device captions
-- Export to MP4, MOV or GIF
+- Camera bubble, built-in wallpapers, your own pictures and videos, rounded corners and shadows
+- On-device captions you can edit, import and export (SRT, VTT); cut by editing the transcript
+- Logo, intro and outro cards, device frames and cursor styles
+- Export to MP4, MOV (including ProRes and transparent backgrounds), GIF or animated PNG
+- Optional upload to your own Google Drive or Dropbox, with a link to copy
 - A small recording pill you can dock to any edge or corner of the screen
 - Automatic updates
 

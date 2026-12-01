@@ -263,6 +263,8 @@ final class WebcamCaptureEngine: NSObject, @unchecked Sendable {
     private func openWriter(_ track: TrackWriter, first: CMSampleBuffer) -> Bool {
         let fileType: AVFileType = track.isVideo ? .mov : .m4a
         guard let writer = try? AVAssetWriter(outputURL: track.url, fileType: fileType) else { return false }
+        // Fragments keep the file readable if the app stops mid-take.
+        writer.movieFragmentInterval = CMTime(seconds: 5, preferredTimescale: 600)
         let input: AVAssetWriterInput
         if track.isVideo {
             guard let format = CMSampleBufferGetFormatDescription(first) else { return false }
@@ -271,6 +273,7 @@ final class WebcamCaptureEngine: NSObject, @unchecked Sendable {
                 AVVideoCodecKey: AVVideoCodecType.h264,
                 AVVideoWidthKey: Int(dims.width),
                 AVVideoHeightKey: Int(dims.height),
+                AVVideoColorPropertiesKey: VideoColor.rec709,
                 AVVideoCompressionPropertiesKey: [
                     AVVideoAverageBitRateKey: max(4_000_000, Int(dims.width) * Int(dims.height) * 4),
                     AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,

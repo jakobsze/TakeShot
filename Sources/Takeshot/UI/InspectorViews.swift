@@ -3,7 +3,7 @@ import AppKit
 import UniformTypeIdentifiers
 
 enum InspectorTab: String, CaseIterable {
-    case selection, background, frame, cursor, zoom, camera, audio, captions
+    case selection, background, frame, cursor, zoom, camera, audio, captions, brand
 
     var icon: String {
         switch self {
@@ -15,6 +15,7 @@ enum InspectorTab: String, CaseIterable {
         case .camera: return "video"
         case .audio: return "speaker.wave.2"
         case .captions: return "captions.bubble"
+        case .brand: return "seal"
         }
     }
 
@@ -28,6 +29,7 @@ enum InspectorTab: String, CaseIterable {
         case .camera: return "Camera"
         case .audio: return "Audio"
         case .captions: return "Captions & keys"
+        case .brand: return "Brand"
         }
     }
 }
@@ -64,9 +66,19 @@ struct InspectorPanel: View {
                 case .camera: CameraInspector(model: model)
                 case .audio: AudioInspector(model: model)
                 case .captions: CaptionsInspector(model: model)
+                case .brand: BrandInspector(model: model)
                 }
             }
             .formStyle(.grouped)
+            .environment(\.sliderEditing) { editing in
+                if editing {
+                    model.setLiveEditing(true)
+                } else {
+                    // Apply after the slider has fully finished its mouse
+                    // tracking; publishing inside it caused one more flicker.
+                    DispatchQueue.main.async { model.setLiveEditing(false) }
+                }
+            }
         }
         .background(Color(nsColor: .windowBackgroundColor))
     }
@@ -86,40 +98,95 @@ private struct Group2<Content: View>: View {
 
 private struct BackgroundInspector: View {
     @ObservedObject var model: EditorModel
+    @ObservedObject private var library = BackgroundLibrary.shared
+    /// The wallpaper tab picked by hand; nil shows the tab of the current wallpaper.
+    @State private var wallpaperTab: WallpaperTab?
+
+    private struct WallpaperTab: Hashable {
+        let id: String
+        let title: String
+        static let mine = WallpaperTab(id: "mine", title: "Mine")
+    }
+
+    private var wallpaperTabs: [WallpaperTab] {
+        Wallpaper.collections.map { WallpaperTab(id: $0.id, title: $0.title) } + [.mine]
+    }
+
+    private func currentWallpaperTab(_ style: StyleConfig) -> WallpaperTab {
+        if let wallpaperTab { return wallpaperTab }
+        if let path = style.wallpaperPath, library.wallpapers.contains(path) { return .mine }
+        let current = Wallpaper.resolvedPath(style.wallpaperPath)
+        let id = Wallpaper.all.first { $0.path == current }?.collection
+        return wallpaperTabs.first { $0.id == id } ?? wallpaperTabs[0]
+    }
+
+    private func gradientSwatch(_ g: GradientSpec, selected: Bool) -> some View {
+        LinearGradient(colors: [Color(hex: g.startHex), Color(hex: g.endHex)],
+                       startPoint: UnitPoint(x: 0.5 - cos(g.angle * .pi / 180) / 2, y: 0.5 - sin(g.angle * .pi / 180) / 2),
+                       endPoint: UnitPoint(x: 0.5 + cos(g.angle * .pi / 180) / 2, y: 0.5 + sin(g.angle * .pi / 180) / 2))
+            .frame(height: 40)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(selected ? Color.accentColor : .clear, lineWidth: 2.5))
+            .onTapGesture { model.updateStyle { $0.gradient = g } }
+    }
+
+    private func colorSwatch(_ hex: String, selected: Bool) -> some View {
+        RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color(hex: hex)).frame(height: 24)
+            .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).stroke(selected ? Color.accentColor : Color.gray.opacity(0.3), lineWidth: selected ? 2.5 : 1))
+            .onTapGesture { model.updateStyle { $0.backgroundColorHex = hex } }
+    }
+
+    private func chooseFile(_ types: [UTType]) -> URL? {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = types
+        return panel.runModal() == .OK ? panel.url : nil
+    }
 
     var body: some View {
         let style = model.project.style
         Group {
-            Picker("", selection: styleBinding(model, \.backgroundType)) {
-                ForEach(BackgroundType.allCases, id: \.self) { Text($0.label).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            // A drawn tab strip rather than a segmented Picker: on newer macOS the
+            // segmented control re-measured itself when the window activated or
+            // the editor redrew (e.g. clicking the timeline), changing its own
+            // size and widening the whole inspector form.
+            TabStrip(options: BackgroundType.allCases, label: \.label, selection: styleBinding(model, \.backgroundType))
 
             switch style.backgroundType {
             case .wallpaper:
-                if Wallpaper.all.isEmpty {
-                    Text("No macOS wallpapers found on this Mac.").foregroundStyle(.secondary)
-                } else {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
-                        ForEach(Wallpaper.all) { wp in
-                            WallpaperThumb(wallpaper: wp, selected: (style.wallpaperPath ?? Wallpaper.all.first?.path) == wp.path)
-                                .onTapGesture { model.updateStyle { $0.wallpaperPath = wp.path } }
+                let tab = currentWallpaperTab(style)
+                TabStrip(options: wallpaperTabs, label: \.title,
+                         selection: Binding(get: { tab }, set: { wallpaperTab = $0 }), prominent: false)
+                if tab == .mine {
+                    SwatchGrid(columns: 4, cells:
+                        library.wallpapers.map { path in
+                            AnyView(WallpaperThumb(wallpaper: Wallpaper(path: path, thumbnailPath: path), selected: style.wallpaperPath == path)
+                                .onTapGesture { model.updateStyle { $0.wallpaperPath = path } }
+                                .contextMenu { Button("Remove from library", role: .destructive) { library.remove(wallpaper: path) } })
                         }
-                    }
+                        + [AnyView(AddToLibraryTile(height: 40, help: "Add an image from your Mac to your wallpapers") {
+                            if let url = chooseFile([.image]), let path = library.addWallpaper(from: url) {
+                                model.updateStyle { $0.wallpaperPath = path }
+                            }
+                        })])
+                } else if let collection = Wallpaper.collections.first(where: { $0.id == tab.id }) {
+                    let current = Wallpaper.resolvedPath(style.wallpaperPath)
+                    SwatchGrid(columns: 4, cells:
+                        collection.wallpapers.map { wp in
+                            AnyView(WallpaperThumb(wallpaper: wp, selected: current == wp.path)
+                                .onTapGesture { model.updateStyle { $0.wallpaperPath = wp.path } })
+                        })
                 }
             case .gradient:
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
-                    ForEach(GradientSpec.presets, id: \.self) { g in
-                        LinearGradient(colors: [Color(hex: g.startHex), Color(hex: g.endHex)],
-                                       startPoint: UnitPoint(x: 0.5 - cos(g.angle * .pi / 180) / 2, y: 0.5 - sin(g.angle * .pi / 180) / 2),
-                                       endPoint: UnitPoint(x: 0.5 + cos(g.angle * .pi / 180) / 2, y: 0.5 + sin(g.angle * .pi / 180) / 2))
-                            .frame(height: 40)
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(style.gradient == g ? Color.accentColor : .clear, lineWidth: 2.5))
-                            .onTapGesture { model.updateStyle { $0.gradient = g } }
+                SwatchGrid(columns: 4, cells:
+                    GradientSpec.presets.map { g in AnyView(gradientSwatch(g, selected: style.gradient == g)) }
+                    + library.gradients.map { g in
+                        AnyView(gradientSwatch(g, selected: style.gradient == g)
+                            .contextMenu { Button("Remove from library", role: .destructive) { library.remove(gradient: g) } })
                     }
-                }
+                    + [AnyView(AddToLibraryTile(height: 40, help: "Save this gradient to your library") {
+                        library.add(gradient: style.gradient)
+                    }
+                    .disabled(GradientSpec.presets.contains(style.gradient) || library.gradients.contains(style.gradient)))])
                 HStack {
                     ColorPicker("From", selection: Binding(get: { Color(hex: style.gradient.startHex) },
                                                            set: { c in model.updateStyle("gstart") { $0.gradient.startHex = c.toHex() } }))
@@ -130,13 +197,16 @@ private struct BackgroundInspector: View {
                               range: 0...360, format: "%.0f", suffix: "°")
             case .color:
                 ColorPicker("Color", selection: styleColorBinding(model, \.backgroundColorHex))
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 8), spacing: 6) {
-                    ForEach(["000000", "1E1E1E", "FFFFFF", "F2F2F7", "FF3B30", "FF9500", "FFCC00", "34C759", "00C7BE", "007AFF", "5856D6", "AF52DE", "FF2D55", "A2845E", "8E8E93", "5E5CE6"], id: \.self) { hex in
-                        RoundedRectangle(cornerRadius: 5).fill(Color(hex: hex)).frame(height: 24)
-                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(style.backgroundColorHex == hex ? Color.accentColor : Color.gray.opacity(0.3), lineWidth: style.backgroundColorHex == hex ? 2.5 : 1))
-                            .onTapGesture { model.updateStyle { $0.backgroundColorHex = hex } }
+                SwatchGrid(columns: 8, cells:
+                    Self.builtInColors.map { hex in AnyView(colorSwatch(hex, selected: style.backgroundColorHex == hex)) }
+                    + library.colors.map { hex in
+                        AnyView(colorSwatch(hex, selected: style.backgroundColorHex == hex)
+                            .contextMenu { Button("Remove from library", role: .destructive) { library.remove(color: hex) } })
                     }
-                }
+                    + [AnyView(AddToLibraryTile(height: 24, help: "Save this colour to your library") {
+                        library.add(color: style.backgroundColorHex)
+                    }
+                    .disabled(Self.builtInColors.contains(style.backgroundColorHex) || library.colors.contains(style.backgroundColorHex)))])
             case .image:
                 HStack {
                     Text(style.backgroundImagePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "No image chosen")
@@ -150,11 +220,26 @@ private struct BackgroundInspector: View {
                         }
                     }
                 }
+            case .video:
+                HStack {
+                    Text(style.backgroundVideoPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "No video chosen")
+                        .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Choose…") {
+                        if let url = chooseFile([.movie]) { model.updateStyle { $0.backgroundVideoPath = url.path } }
+                    }
+                }
+                Text("The video loops behind your recording, without sound.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
             LabeledSlider(label: "Blur", value: styleBinding(model, \.backgroundBlur), range: 0...1)
         }
     }
+}
+
+extension BackgroundInspector {
+    static let builtInColors = ["000000", "1E1E1E", "FFFFFF", "F2F2F7", "FF3B30", "FF9500", "FFCC00", "34C759", "00C7BE", "007AFF", "5856D6", "AF52DE", "FF2D55", "A2845E", "8E8E93", "5E5CE6"]
 }
 
 // MARK: - Frame
@@ -174,6 +259,14 @@ private struct FrameInspector: View {
                 }
                 Picker("Aspect ratio", selection: styleBinding(model, \.aspectRatio)) {
                     ForEach(AspectRatioOption.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+            }
+            Group2(title: "Device") {
+                Picker("Device frame", selection: styleBinding(model, \.deviceFrame)) {
+                    ForEach(DeviceFrame.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                if style.deviceFrame != .none {
+                    ColorPicker("Device color", selection: styleColorBinding(model, \.deviceColorHex))
                 }
             }
             Group2(title: "Inset") {
@@ -224,9 +317,32 @@ private struct CursorInspector: View {
                 Picker("Style", selection: styleBinding(model, \.cursorStyle)) {
                     ForEach(CursorStyle.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
+                if style.cursorStyle.usesColor {
+                    ColorPicker("Cursor color", selection: styleColorBinding(model, \.cursorColorHex))
+                }
                 LabeledSlider(label: "Size", value: styleBinding(model, \.cursorSize), range: 0.5...5, format: "%.1fx")
                 LabeledSlider(label: "Tilt on move", value: styleBinding(model, \.cursorTilt), range: 0...1)
                 LabeledSlider(label: "Motion blur", value: styleBinding(model, \.motionBlurCursor), range: 0...1)
+            }
+            Group2(title: "Size changes") {
+                ForEach(model.project.cursorSizes.sorted { $0.start < $1.start }) { range in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("\(formatTime(model.renderState.clipMap.outputTimeClamped(atSource: range.start), tenths: true)) – \(formatTime(model.renderState.clipMap.outputTimeClamped(atSource: range.end), tenths: true))")
+                                .font(.callout.monospacedDigit())
+                            Spacer()
+                            Button { model.deleteCursorSize(range.id) } label: { Image(systemName: "minus.circle") }
+                                .buttonStyle(.borderless)
+                                .help("Remove this size change")
+                        }
+                        LabeledSlider(label: "Size", value: Binding(get: { range.scale }, set: { v in model.updateCursorSize(range.id) { $0.scale = v } }),
+                                      range: 0.3...4, format: "%.1fx")
+                        LabeledSlider(label: "Length", value: Binding(get: { range.end - range.start }, set: { v in model.updateCursorSize(range.id) { $0.end = $0.start + v } }),
+                                      range: 0.5...20, format: "%.1f", suffix: "s")
+                    }
+                }
+                Button("Add size change at playhead") { model.addCursorSize() }
+                Text("Makes the cursor bigger or smaller for part of the video.").font(.caption).foregroundStyle(.secondary)
             }
             Group2(title: "Movement") {
                 Toggle("Smooth movement", isOn: styleBinding(model, \.smoothCursor))
@@ -292,6 +408,8 @@ private struct ZoomInspector: View {
                 }
                 LabeledSlider(label: "Default zoom", value: styleBinding(model, \.defaultZoom), range: 1.2...5, format: "%.1fx")
                 Toggle("Always keep zoomed in", isOn: styleBinding(model, \.alwaysKeepZoomedIn))
+                Toggle("Zoom the whole scene", isOn: styleBinding(model, \.zoomWholeScene))
+                    .help("On: the background, frame and recording zoom together. Off: only the recording zooms, inside its frame.")
                 LabeledSlider(label: "Follow margin", value: styleBinding(model, \.followEdgeMargin), range: 0...0.45)
             }
             Group2(title: "Camera movement") {
@@ -356,11 +474,18 @@ private struct CameraInspector: View {
                     LabeledSlider(label: "Border", value: styleBinding(model, \.cameraBorderWidth), range: 0...16, format: "%.0f")
                         .disabled(style.cameraRemoveBackground)
                         .help(style.cameraRemoveBackground ? "Borders don't apply when the background is removed" : "")
+                    if style.cameraBorderWidth > 0 && !style.cameraRemoveBackground {
+                        ColorPicker("Border colour", selection: styleColorBinding(model, \.cameraBorderColorHex), supportsOpacity: false)
+                    }
                 }
                 .disabled(style.hideCamera)
                 Group2(title: "Behavior") {
                     Toggle("Mirror", isOn: styleBinding(model, \.mirrorCamera))
-                    LabeledSlider(label: "Size when zoomed", value: styleBinding(model, \.cameraScaleDuringZoom), range: 0.3...1.2, format: "%.1fx")
+                    Toggle("Resize with zooms", isOn: styleBinding(model, \.cameraResizesWithZoom))
+                        .help("Off: the camera keeps its size while the screen zooms in and out")
+                    if style.cameraResizesWithZoom {
+                        LabeledSlider(label: "Size when zoomed", value: styleBinding(model, \.cameraScaleDuringZoom), range: 0.3...1.2, format: "%.1fx")
+                    }
                     Toggle("Auto-frame (keep face centred)", isOn: styleBinding(model, \.cameraAutoFrame))
                     LabeledSlider(label: "Camera zoom", value: styleBinding(model, \.cameraZoom), range: 1...2.5, format: "%.1fx")
                     Toggle("Remove background", isOn: styleBinding(model, \.cameraRemoveBackground))
@@ -448,6 +573,11 @@ private struct AudioInspector: View {
                 LabeledSlider(label: "Speed", value: $typingFactor, range: 1.5...8, format: "%.1fx")
                 Button("Speed up typing segments") { model.speedUpTyping(factor: typingFactor) }
                 Divider()
+                Text("Remove filler words").font(.callout.weight(.medium))
+                Button("Cut “um”, “uh” and similar") { model.removeFillerWords() }
+                    .disabled(!model.project.captions.contains { $0.words != nil })
+                Text("Uses the transcript (Captions tab).").font(.caption).foregroundStyle(.secondary)
+                Divider()
                 Button("Restore all cut/sped-up parts") { model.resetCuts() }
                     .disabled(model.project.clips.count == 1 && model.project.clips.first?.speed == 1)
             }
@@ -459,9 +589,12 @@ private struct AudioInspector: View {
 
 private struct CaptionsInspector: View {
     @ObservedObject var model: EditorModel
+    @State private var showTranscript = false
+    @State private var aiTask: AIAssistant.Task?
 
     var body: some View {
         let style = model.project.style
+        let hasWords = model.project.captions.contains { $0.words != nil }
         Group {
             Group2(title: "Captions") {
                 Toggle("Show captions", isOn: styleBinding(model, \.showCaptions))
@@ -473,7 +606,18 @@ private struct CaptionsInspector: View {
                         Button("Clear", role: .destructive) { model.clearCaptions() }
                     }
                 }
-                Text("Transcribed on this Mac with Apple's speech recognition.").font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Button { model.addCaption() } label: { Label("Add caption", systemImage: "plus") }
+                        .help("Adds a caption at the playhead; type its text below and drag its edges on the timeline")
+                    Button("Import SRT/VTT…") { importCaptionFile() }
+                }
+                if !model.project.captions.isEmpty {
+                    HStack {
+                        Button("Save SRT…") { saveCaptionFile(.srt) }
+                        Button("Save WebVTT…") { saveCaptionFile(.vtt) }
+                    }
+                }
+                Text("Generate them with Apple's speech recognition on this Mac, or add and type your own.").font(.caption).foregroundStyle(.secondary)
                 ForEach(model.project.captions) { caption in
                     HStack(alignment: .top, spacing: 6) {
                         Text(formatTime(model.renderState.clipMap.outputTimeClamped(atSource: caption.start), tenths: false))
@@ -483,11 +627,30 @@ private struct CaptionsInspector: View {
                         TextField("", text: Binding(get: { caption.text }, set: { model.updateCaption(caption.id, text: $0) }), axis: .vertical)
                             .textFieldStyle(.plain)
                             .font(.callout)
+                            .labelsHidden()
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         Button { model.deleteCaption(caption.id) } label: { Image(systemName: "minus.circle") }
                             .buttonStyle(.borderless)
                     }
                     .padding(4)
-                    .background(RoundedRectangle(cornerRadius: 4).fill(model.selection == .caption(caption.id) ? Color.accentColor.opacity(0.15) : .clear))
+                    .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(model.selection == .caption(caption.id) ? Color.accentColor.opacity(0.15) : .clear))
+                }
+            }
+            // Needs word timings, which only generated captions have.
+            if hasWords {
+                Group2(title: "Transcript") {
+                    Button("Edit video by transcript…") { showTranscript = true }
+                    Button("Remove filler words (um, uh…)") { model.removeFillerWords() }
+                }
+            }
+            if !model.project.captions.isEmpty {
+                Group2(title: "Write with Apple Intelligence") {
+                    ForEach(AIAssistant.Task.allCases) { task in
+                        Button { aiTask = task } label: { Label("\(task.label)…", systemImage: task.icon) }
+                    }
+                    Text(AIAssistant.unavailableReason ?? "Runs on this Mac from the transcript; nothing is uploaded.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             Group2(title: "Keyboard shortcuts") {
@@ -508,6 +671,125 @@ private struct CaptionsInspector: View {
                     }
                 }
             }
+        }
+        .sheet(isPresented: $showTranscript) { TranscriptView(model: model, isPresented: $showTranscript) }
+        .sheet(item: $aiTask) { task in
+            AIResultView(task: task, state: model.renderState, projectName: model.project.name,
+                         isPresented: Binding(get: { aiTask != nil }, set: { if !$0 { aiTask = nil } }))
+        }
+    }
+
+    private func importCaptionFile() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = ["srt", "vtt"].compactMap { UTType(filenameExtension: $0) }
+        panel.allowsOtherFileTypes = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        var replacing = false
+        if !model.project.captions.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "Replace the current captions?"
+            alert.informativeText = "The file's captions can replace the ones you have, or be added to them."
+            alert.addButton(withTitle: "Replace")
+            alert.addButton(withTitle: "Add to them")
+            alert.addButton(withTitle: "Cancel")
+            switch alert.runModal() {
+            case .alertFirstButtonReturn: replacing = true
+            case .alertSecondButtonReturn: replacing = false
+            default: return
+            }
+        }
+        do { try model.importCaptions(from: url, replacing: replacing) } catch { model.errorMessage = error.localizedDescription }
+    }
+
+    private func saveCaptionFile(_ format: CaptionFileFormat) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(model.project.name).\(format.rawValue)"
+        panel.allowedContentTypes = [UTType(filenameExtension: format.rawValue) ?? .plainText]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let text = CaptionFiles.text(CaptionFiles.cues(state: model.renderState), format: format)
+        do { try text.write(to: url, atomically: true, encoding: .utf8) } catch { model.errorMessage = error.localizedDescription }
+    }
+}
+
+// MARK: - Brand
+
+private struct BrandInspector: View {
+    @ObservedObject var model: EditorModel
+    @State private var kits = BrandStore.names()
+    @State private var savingName = ""
+    @State private var showSave = false
+
+    var body: some View {
+        let style = model.project.style
+        Group {
+            Group2(title: "Brand kits") {
+                if kits.isEmpty {
+                    Text("Save your logo, colours and title cards as a kit to reuse them in other recordings.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    ForEach(kits, id: \.self) { name in
+                        HStack {
+                            Text(name).lineLimit(1)
+                            Spacer()
+                            Button("Apply") { model.applyBrand(name) }
+                            Button { BrandStore.delete(name: name); kits = BrandStore.names() } label: { Image(systemName: "trash") }
+                                .buttonStyle(.borderless)
+                                .help("Delete this brand kit")
+                        }
+                    }
+                }
+                Button("Save current brand as kit…") { savingName = ""; showSave = true }
+            }
+            Group2(title: "Logo") {
+                HStack {
+                    Text(style.logoPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "None")
+                        .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Choose…") {
+                        let panel = NSOpenPanel()
+                        panel.allowedContentTypes = [.image]
+                        if panel.runModal() == .OK, let url = panel.url {
+                            model.updateStyle { $0.logoPath = url.path }
+                        }
+                    }
+                    if style.logoPath != nil {
+                        Button { model.updateStyle { $0.logoPath = nil } } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.borderless)
+                    }
+                }
+                if style.logoPath != nil {
+                    Picker("Corner", selection: styleBinding(model, \.logoCorner)) {
+                        ForEach(CameraCorner.allCases.filter { $0 != .custom }, id: \.self) { Text($0.label).tag($0) }
+                    }
+                    LabeledSlider(label: "Size", value: styleBinding(model, \.logoSize), range: 0.04...0.4)
+                    LabeledSlider(label: "Opacity", value: styleBinding(model, \.logoOpacity), range: 0...1)
+                }
+            }
+            Group2(title: "Intro card") {
+                TextField("Title", text: styleBinding(model, \.introTitle))
+                TextField("Subtitle", text: styleBinding(model, \.introSubtitle))
+                LabeledSlider(label: "Length", value: styleBinding(model, \.introDuration), range: 1...8, format: "%.1f", suffix: "s")
+            }
+            Group2(title: "Outro card") {
+                TextField("Title", text: styleBinding(model, \.outroTitle))
+                TextField("Subtitle", text: styleBinding(model, \.outroSubtitle))
+                LabeledSlider(label: "Length", value: styleBinding(model, \.outroDuration), range: 1...8, format: "%.1f", suffix: "s")
+            }
+            Group2(title: "Card style") {
+                ColorPicker("Background", selection: styleColorBinding(model, \.titleCardColorHex))
+                ColorPicker("Text", selection: styleColorBinding(model, \.titleCardTextHex))
+                Toggle("Show logo on cards", isOn: styleBinding(model, \.titleCardShowsLogo))
+                Text("Cards cover the start and end of the video and fade out and in. Leave a title empty for no card.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .alert("Save brand kit", isPresented: $showSave) {
+            TextField("Name", text: $savingName)
+            Button("Save") {
+                let name = savingName.trimmingCharacters(in: .whitespaces)
+                if !name.isEmpty { BrandStore.save(style: model.project.style, name: name); kits = BrandStore.names() }
+            }
+            Button("Cancel", role: .cancel) {}
         }
     }
 }
@@ -584,6 +866,22 @@ private struct SelectionInspector: View {
     private func zoomEditor(_ zoom: ZoomRange) -> some View {
         Section {
             LabeledSlider(label: "Zoom level", value: Binding(get: { zoom.scale }, set: { v in model.updateZoom(zoom.id, coalesce: "scale") { $0.scale = v } }), range: 1.1...5, format: "%.1fx")
+            LabeledSlider(label: "Zoom blur", value: Binding(
+                get: { zoom.zoomBlur ?? model.project.style.motionBlurZoom },
+                set: { v in model.updateZoom(zoom.id, coalesce: "zoomBlur") { $0.zoomBlur = v } }), range: 0...1)
+                .help("Blur while zooming in and out, for this zoom")
+            LabeledSlider(label: "Motion blur", value: Binding(
+                get: { zoom.motionBlur ?? model.project.style.motionBlurPan },
+                set: { v in model.updateZoom(zoom.id, coalesce: "motionBlur") { $0.motionBlur = v } }), range: 0...1)
+                .help("Blur while the camera moves to follow you, for this zoom")
+            if zoom.zoomBlur != nil || zoom.motionBlur != nil {
+                HStack {
+                    Button("Reset to defaults") { model.updateZoom(zoom.id) { $0.zoomBlur = nil; $0.motionBlur = nil } }
+                    Button("Use for all zooms") { model.useBlurForAllZooms(zoom.id) }
+                        .help("Makes these the project's defaults (saved with presets) and applies them to every zoom")
+                }
+                .controlSize(.small)
+            }
             Picker("Focus", selection: Binding(get: { zoom.mode }, set: { v in model.updateZoom(zoom.id) { $0.mode = v } })) {
                 ForEach(ZoomMode.allCases, id: \.self) { Text($0.label).tag($0) }
             }
@@ -625,6 +923,18 @@ private struct SelectionInspector: View {
         Section {
             Picker("Layout", selection: Binding(get: { layout.kind }, set: { v in model.updateLayout(layout.id) { $0.kind = v } })) {
                 ForEach(LayoutKind.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            if layout.kind == .cameraOnly {
+                LabeledSlider(label: "Fill screen", value: Binding(
+                    get: { layout.cameraFill * 100 },
+                    set: { v in model.updateLayout(layout.id, coalesce: "fill") { $0.cameraFill = v / 100 } }),
+                    range: 0...100, format: "%.0f", suffix: "%")
+                    .help("0% keeps the camera framed like the recording; 100% fills the whole video edge to edge")
+                HStack {
+                    Button("Framed") { model.updateLayout(layout.id) { $0.cameraFill = 0 } }
+                    Button("Full screen") { model.updateLayout(layout.id) { $0.cameraFill = 1 } }
+                }
+                .controlSize(.small)
             }
             timeRangeFields(start: layout.start, end: layout.end) { s, e in model.updateLayout(layout.id, coalesce: "times") { $0.start = s; $0.end = e } }
             Button("Delete layout", role: .destructive) { model.deleteLayout(layout.id) }

@@ -29,13 +29,14 @@ struct SpringConfig: Codable, Equatable {
 }
 
 enum BackgroundType: String, Codable, CaseIterable {
-    case wallpaper, gradient, color, image
+    case wallpaper, gradient, color, image, video
     var label: String {
         switch self {
         case .wallpaper: return "Wallpaper"
         case .gradient: return "Gradient"
         case .color: return "Color"
         case .image: return "Image"
+        case .video: return "Video"
         }
     }
 }
@@ -92,6 +93,8 @@ enum AspectRatioOption: String, Codable, CaseIterable {
         case .r21x9: return "21:9 Cinema"
         }
     }
+    /// Compact form for the toolbar: "Auto", "16:9", "9:16"…
+    var shortLabel: String { label.components(separatedBy: " ").first ?? label }
     /// nil means "use the recording's own aspect".
     var ratio: Double? {
         switch self {
@@ -114,11 +117,32 @@ enum CursorStyle: String, Codable, CaseIterable {
     case arrow
     /// A soft circle, like a touch indicator.
     case touch
+    /// A small solid dot in `cursorColorHex`.
+    case dot
+    /// The recorded cursor with a soft glow in `cursorColorHex` around it.
+    case highlight
     var label: String {
         switch self {
         case .recorded: return "As recorded"
         case .arrow: return "macOS arrow"
         case .touch: return "Touch circle"
+        case .dot: return "Dot"
+        case .highlight: return "Highlighted"
+        }
+    }
+    /// Styles drawn in the cursor colour.
+    var usesColor: Bool { self == .dot || self == .highlight }
+}
+
+/// A device drawn around the recording.
+enum DeviceFrame: String, Codable, CaseIterable {
+    case none, laptop, display, phone
+    var label: String {
+        switch self {
+        case .none: return "None"
+        case .laptop: return "Laptop"
+        case .display: return "Desktop display"
+        case .phone: return "Phone"
         }
     }
 }
@@ -168,6 +192,8 @@ enum CameraAspect: String, Codable, CaseIterable {
 struct StyleConfig: Codable, Equatable {
     // MARK: Background
     var backgroundType: BackgroundType = .gradient
+    /// Video looped behind the recording (muted) when `backgroundType` is `.video`.
+    var backgroundVideoPath: String?
     var wallpaperPath: String?
     var gradient: GradientSpec = GradientSpec.presets[0]
     var backgroundColorHex: String = "1E1E1E"
@@ -184,6 +210,9 @@ struct StyleConfig: Codable, Equatable {
     var insetColorHex: String = "000000"
     var insetAlpha: Double = 1
     var windowFrame: WindowFrameStyle = .none
+    var deviceFrame: DeviceFrame = .none
+    /// Body colour of the device frame.
+    var deviceColorHex: String = "1C1C1E"
     var aspectRatio: AspectRatioOption = .auto
     /// Normalized (0...1, top-left origin) crop of the recording.
     var cropX: Double = 0
@@ -212,6 +241,8 @@ struct StyleConfig: Codable, Equatable {
     var removeCursorShake = true
     var clickEffect: ClickEffect = .rippleAndPress
     var rippleColorHex: String = "FFFFFF"
+    /// Colour of the Dot and Highlighted cursor styles.
+    var cursorColorHex: String = "FFCC00"
     var clickSound = false
     var clickSoundVolume: Double = 0.4
 
@@ -224,6 +255,9 @@ struct StyleConfig: Codable, Equatable {
     var zoomSpring: SpringConfig = .cameraDefault
     var defaultZoom: Double = 2.0
     var alwaysKeepZoomedIn = false
+    /// Zooms move a camera over the whole scene (background, frame and
+    /// recording together) instead of zooming the recording inside its frame.
+    var zoomWholeScene = true
     /// Fraction of the visible viewport kept as a margin before an auto zoom
     /// pans to follow the cursor.
     var followEdgeMargin: Double = 0.25
@@ -240,6 +274,8 @@ struct StyleConfig: Codable, Equatable {
     var cameraCustomY: Double = 0.8
     /// Camera size multiplier while the screen is fully zoomed in.
     var cameraScaleDuringZoom: Double = 0.7
+    /// Off: the camera keeps its size while the screen zooms.
+    var cameraResizesWithZoom = true
     var cameraAspect: CameraAspect = .square
     var cameraRemoveBackground = false
     /// Keep the detected face centred in the camera shape.
@@ -248,6 +284,8 @@ struct StyleConfig: Codable, Equatable {
     var cameraZoom: Double = 1.0
     var cameraShadow: Double = 0.5
     var cameraBorderWidth: Double = 0
+    /// Colour of the camera border (shown once the border is wider than 0).
+    var cameraBorderColorHex = "FFFFFF"
 
     // MARK: Overlays
     var showShortcuts = false
@@ -255,6 +293,26 @@ struct StyleConfig: Codable, Equatable {
     var shortcutsSize: Double = 1
     var showCaptions = true
     var captionsSize: Double = 1
+
+    // MARK: Brand
+    /// Logo shown in a corner for the whole video.
+    var logoPath: String?
+    var logoCorner: CameraCorner = .topRight
+    /// Logo width as a fraction of the canvas's shorter side.
+    var logoSize: Double = 0.14
+    var logoOpacity: Double = 0.9
+    /// Title card shown over the first seconds (empty title and no logo: none).
+    var introTitle: String = ""
+    var introSubtitle: String = ""
+    var introDuration: Double = 3
+    /// Card shown over the last seconds.
+    var outroTitle: String = ""
+    var outroSubtitle: String = ""
+    var outroDuration: Double = 3
+    var titleCardColorHex: String = "111114"
+    var titleCardTextHex: String = "FFFFFF"
+    /// Show the logo on the title cards.
+    var titleCardShowsLogo = true
 
     // MARK: Audio
     var masterVolume: Double = 1
