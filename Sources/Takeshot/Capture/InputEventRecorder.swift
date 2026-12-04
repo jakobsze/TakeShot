@@ -17,11 +17,6 @@ final class InputEventRecorder {
     private var recordKeys = true
     private(set) var log = InputEventLog()
 
-    static func ensureAccessibilityPermission() {
-        let opts: NSDictionary = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
-        _ = AXIsProcessTrustedWithOptions(opts)
-    }
-
     /// Session-relative time for "now", excluding paused spans.
     func sessionTime(_ now: CFTimeInterval = CACurrentMediaTime()) -> Double {
         now - sessionStart - pausedTotal
@@ -55,7 +50,6 @@ final class InputEventRecorder {
             if CGPreflightListenEventAccess() {
                 keyTap = makeTap(mask: CGEventMask(1 << CGEventType.keyDown.rawValue))
             } else {
-                CGRequestListenEventAccess()
                 NSLog("InputEventRecorder: Input Monitoring not granted; keystrokes won't be recorded this time.")
             }
         }

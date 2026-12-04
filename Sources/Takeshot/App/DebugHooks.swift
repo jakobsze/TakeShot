@@ -9,6 +9,124 @@ import CoreImage
 @MainActor
 enum DebugHooks {
     static func runIfRequested() -> Bool {
+        // TAKESHOT_TEST_KEYSTROKES=1: type "Website redesign" with a typo fixed by ⌫, log the
+        // typed-text label and the badges, and quit.
+        if ProcessInfo.processInfo.environment["TAKESHOT_TEST_KEYSTROKES"] == "1" {
+            var events: [InputEvent] = []
+            var t = 1.0
+            func key(_ c: String, _ code: Int, _ mods: UInt64 = 0) {
+                events.append(InputEvent(t: t, x: 0, y: 0, kind: .keyDown, chars: c, keyCode: code, modifiers: mods)); t += 0.15
+            }
+            for c in "Website" { key(String(c), 0) }
+            key(" ", 49)
+            for c in "redx" { key(String(c), 0) }
+            key("\u{7F}", 51)
+            for c in "esign" { key(String(c), 0) }
+            t += 3
+            key(" ", 49)              // lone Space: a badge
+            t += 3
+            key("\u{7F}", 51, 0x100000) // ⌘⌫: a shortcut badge
+            let track = KeystrokeTrack(events: events, offset: 0)
+            NSLog("KEYTEST: typed=\"\(track.label(at: 1 + 0.15 * 18, includeTyping: true)?.text ?? "nil")\"")
+            NSLog("KEYTEST: lone space=\"\(track.label(at: t - 3.1, includeTyping: true)?.text ?? "nil")\"")
+            NSLog("KEYTEST: cmd-delete=\"\(track.label(at: t - 0.1, includeTyping: true)?.text ?? "nil")\"")
+            exit(0)
+        }
+        // TAKESHOT_TEST_SETUP=1: check that the last camera/microphone is picked again (by ID, by
+        // name, when it reconnects, not over a choice made meanwhile, "none" remembered, and
+        // restored only once). Uses the real devices without turning the camera on; the saved
+        // keys are put back afterwards. Logs SETUPTEST lines and quits.
+        if ProcessInfo.processInfo.environment["TAKESHOT_TEST_SETUP"] == "1" {
+            let d = UserDefaults.standard
+            let keys = ["lastCameraID", "lastCameraName", "lastMicrophoneID", "lastMicrophoneName"]
+            let backup = keys.map { d.object(forKey: $0) }
+            // exit() skips `defer`, so put the keys back explicitly before each exit.
+            func restoreKeys() { for (k, v) in zip(keys, backup) { d.set(v, forKey: k) }; d.synchronize() }
+            let cams = WebcamCaptureEngine.availableCameras(), mics = WebcamCaptureEngine.availableMicrophones()
+            guard cams.count >= 2, let mic = mics.first else {
+                NSLog("SETUPTEST: needs 2 cameras and a microphone (found \(cams.count), \(mics.count))"); restoreKeys(); exit(2)
+            }
+            let a = cams[0], b = cams[1]
+            var failed = 0
+            func check(_ name: String, _ got: String?, _ want: String?) {
+                let ok = got == want
+                if !ok { failed += 1 }
+                let label = { (id: String?) in id.map { id in (cams + mics).first { $0.uniqueID == id }?.localizedName ?? id } ?? "none" }
+                NSLog("SETUPTEST: \(ok ? "PASS" : "FAIL") \(name): got \(label(got)), want \(label(want))")
+            }
+            func save(cam: String?, camName: String? = nil, mic micID: String? = nil, micName: String? = nil) {
+                d.set(cam, forKey: "lastCameraID"); d.set(camName, forKey: "lastCameraName")
+                d.set(micID, forKey: "lastMicrophoneID"); d.set(micName, forKey: "lastMicrophoneName")
+            }
+            func fresh() -> RecorderViewModel { let m = RecorderViewModel(); m.restoreLastSetup(); m.loadDevices(); return m }
+
+            save(cam: b.uniqueID); check("same camera by ID", fresh().selectedCameraID, b.uniqueID)
+            save(cam: "gone-id", camName: a.localizedName); check("camera by name when ID changed", fresh().selectedCameraID, a.uniqueID)
+            save(cam: ""); check("no camera remembered", fresh().selectedCameraID, nil)
+            save(cam: "gone-id", camName: "Gone Camera"); check("missing camera skipped", fresh().selectedCameraID, nil)
+
+            save(cam: b.uniqueID)
+            var m = RecorderViewModel(); m.restoreLastSetup()           // camera list still empty
+            check("camera unplugged at launch", m.selectedCameraID, nil)
+            m.cameras = cams; m.applySavedDevices()                       // it is plugged back in
+            check("camera picked when it reconnects", m.selectedCameraID, b.uniqueID)
+
+            m = RecorderViewModel(); m.restoreLastSetup()
+            m.selectedCameraID = a.uniqueID                               // user picks another first
+            m.cameras = cams; m.applySavedDevices()
+            check("user's choice kept when it reconnects", m.selectedCameraID, a.uniqueID)
+
+            m = fresh(); m.selectedCameraID = a.uniqueID
+            save(cam: b.uniqueID); m.restoreLastSetup(); m.loadDevices()
+            check("restored only once", m.selectedCameraID, a.uniqueID)
+
+            save(cam: "", mic: "gone-id", micName: mic.localizedName)
+            check("microphone by name", fresh().selectedMicrophoneID, mic.uniqueID)
+            save(cam: "", mic: "")
+            check("no microphone remembered", fresh().selectedMicrophoneID, nil)
+
+            NSLog("SETUPTEST: done, \(failed) failed")
+            restoreKeys()
+            exit(failed == 0 ? 0 : 1)
+        }
+        // TAKESHOT_TEST_CROP=1: run the crop maths (handle drags with ⇧/⌥, Ratio presets), log
+        // one CROPTEST line per case with PASS/FAIL, and quit.
+        if ProcessInfo.processInfo.environment["TAKESHOT_TEST_CROP"] == "1" {
+            typealias E = RectEditorView.Edges
+            let start = CGRect(x: 0.2, y: 0.2, width: 0.4, height: 0.3)
+            var failed = 0
+            func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) < 0.0005 }
+            func check(_ name: String, _ r: CGRect, _ ok: Bool) {
+                if !ok { failed += 1 }
+                NSLog("CROPTEST: \(ok ? "PASS" : "FAIL") \(name) -> x=%.3f y=%.3f w=%.3f h=%.3f", r.minX, r.minY, r.width, r.height)
+            }
+            let inside = { (r: CGRect) in r.minX >= 0 && r.minY >= 0 && r.maxX <= 1.0001 && r.maxY <= 1.0001 }
+            var r = RectEditorView.resize(start, edges: [.left], dx: -0.1, dy: 0, keepAspect: false, fromCenter: false)
+            check("left edge out", r, near(r.minX, 0.1) && near(r.maxX, 0.6) && near(r.height, 0.3))
+            r = RectEditorView.resize(start, edges: [.top], dx: 0, dy: 0.05, keepAspect: false, fromCenter: false)
+            check("top edge in", r, near(r.minY, 0.25) && near(r.maxY, 0.5) && near(r.width, 0.4))
+            r = RectEditorView.resize(start, edges: [.right], dx: 0.05, dy: 0, keepAspect: false, fromCenter: true)
+            check("right edge + option", r, near(r.minX, 0.15) && near(r.maxX, 0.65) && near(r.midX, start.midX))
+            r = RectEditorView.resize(start, edges: [.right, .bottom], dx: 0.2, dy: 0.0, keepAspect: true, fromCenter: false)
+            check("corner + shift", r, near(r.width / r.height, start.width / start.height) && near(r.minX, 0.2) && near(r.minY, 0.2) && near(r.width, 0.6))
+            r = RectEditorView.resize(start, edges: [.left, .top], dx: -0.1, dy: -0.1, keepAspect: true, fromCenter: true)
+            check("corner + shift + option", r, near(r.width / r.height, start.width / start.height) && near(r.midX, start.midX) && near(r.midY, start.midY))
+            r = RectEditorView.resize(start, edges: [.right, .bottom], dx: 2, dy: 2, keepAspect: true, fromCenter: false)
+            check("corner + shift past frame", r, inside(r) && near(r.width / r.height, start.width / start.height))
+            r = RectEditorView.resize(start, edges: [.left], dx: 0.9, dy: 0, keepAspect: false, fromCenter: false)
+            check("left edge past right", r, inside(r) && near(r.width, 0.03) && near(r.maxX, 0.6))
+            r = RectEditorView.resize(start, edges: [.left, .top], dx: -1, dy: -1, keepAspect: false, fromCenter: false)
+            check("corner past top-left", r, near(r.minX, 0) && near(r.minY, 0) && near(r.maxX, 0.6) && near(r.maxY, 0.5))
+            let size = CGSize(width: 3456, height: 2234)
+            for ratio in CropPixelFields.ratios {
+                r = CropPixelFields.fit(ratio: ratio.value, around: start, size: size)
+                let pxRatio = (r.width * size.width) / (r.height * size.height)
+                let full = near(r.width, 1) || near(r.height, 1)
+                check("ratio \(ratio.title)", r, inside(r) && abs(pxRatio - ratio.value) < 0.002 && full)
+            }
+            NSLog("CROPTEST: done, \(failed) failed")
+            exit(failed == 0 ? 0 : 1)
+        }
         // TAKESHOT_TEST_TRANSCRIBE=<project folder>: transcribe its audio, log the captions and quit.
         if let path = ProcessInfo.processInfo.environment["TAKESHOT_TEST_TRANSCRIBE"] {
             Task {

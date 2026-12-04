@@ -52,7 +52,8 @@ final class RecordingSession {
             )
         }
 
-        InputEventRecorder.ensureAccessibilityPermission()
+        // No system prompts here: they used to pop up mid-countdown. Permissions are asked for
+        // in the Permissions window (first launch, and before Record when something is missing).
 
         sessionStart = CACurrentMediaTime()
         pausedTotal = 0

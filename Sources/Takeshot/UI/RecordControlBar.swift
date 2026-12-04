@@ -31,9 +31,14 @@ final class RecorderViewModel: ObservableObject {
     @Published var cameras: [AVCaptureDevice] = []
     @Published var microphones: [AVCaptureDevice] = []
     @Published var selectedCameraID: String? {
-        didSet { updateCameraPreview() }
+        didSet {
+            if !restoringDevices { waitingForCamera = false }
+            updateCameraPreview()
+        }
     }
-    @Published var selectedMicrophoneID: String?
+    @Published var selectedMicrophoneID: String? {
+        didSet { if !restoringDevices { waitingForMicrophone = false } }
+    }
     @Published var systemAudioEnabled = false
 
     @Published var isRecording = false
@@ -62,7 +67,17 @@ final class RecorderViewModel: ObservableObject {
                 let displays = try await discoveryEngine.availableDisplays()
                 self.displays = displays
                 if selectedDisplayID == nil {
-                    selectedDisplayID = displays.first?.displayID
+                    selectedDisplayID = displays.first { $0.displayID == savedDisplayID }?.displayID ?? displays.first?.displayID
+                }
+                if let area = savedArea, selectedAreaRect == nil {
+                    savedArea = nil
+                    if let display = displays.first(where: { $0.displayID == area.displayID }),
+                       area.rect.maxX <= CGFloat(display.width) + 1, area.rect.maxY <= CGFloat(display.height) + 1 {
+                        selectedAreaDisplay = display
+                        selectedAreaRect = area.rect
+                    } else if sourceMode == .area {
+                        sourceMode = .display
+                    }
                 }
             } catch {
                 statusMessage = "Failed to list displays: \(error.localizedDescription)"
@@ -87,6 +102,109 @@ final class RecorderViewModel: ObservableObject {
     func loadDevices() {
         cameras = WebcamCaptureEngine.availableCameras()
         microphones = WebcamCaptureEngine.availableMicrophones()
+        applySavedDevices()
+    }
+
+    // MARK: - Remembered setup
+
+    // The camera, microphone, source, display/area and system-audio choice of the last recording
+    // are saved when it starts and picked again on launch. A saved device that isn't connected
+    // (iPhone not nearby, headset off) is skipped quietly and picked as soon as it reappears,
+    // unless you choose something else first. "Don't record camera/microphone" is remembered too.
+
+    private struct SavedArea { var displayID: CGDirectDisplayID; var rect: CGRect }
+    private let defaults = UserDefaults.standard
+    private var restoringDevices = false
+    private var waitingForCamera = false
+    private var waitingForMicrophone = false
+    private var savedDisplayID: CGDirectDisplayID?
+    private var savedArea: SavedArea?
+    private var deviceObservers: [NSObjectProtocol] = []
+    private var setupRestored = false
+
+    /// Runs once per model: the pill's view can appear again, and a second run would re-add the
+    /// device observers and put the saved devices back over a choice made since.
+    func restoreLastSetup() {
+        guard !setupRestored, ProcessInfo.processInfo.environment["TAKESHOT_AUTO_RECORD_TEST"] == nil else { return }
+        setupRestored = true
+        if let raw = defaults.string(forKey: "lastSourceMode"), let mode = SourceMode(rawValue: raw) { sourceMode = mode }
+        systemAudioEnabled = defaults.bool(forKey: "lastSystemAudio")
+        if defaults.object(forKey: "lastDisplayID") != nil {
+            savedDisplayID = CGDirectDisplayID(defaults.integer(forKey: "lastDisplayID"))
+        }
+        if let a = defaults.array(forKey: "lastArea") as? [Double], a.count == 5 {
+            savedArea = SavedArea(displayID: CGDirectDisplayID(a[0]), rect: CGRect(x: a[1], y: a[2], width: a[3], height: a[4]))
+        } else if sourceMode == .area {
+            sourceMode = .display
+        }
+        waitingForCamera = defaults.string(forKey: "lastCameraID") != nil
+        waitingForMicrophone = defaults.string(forKey: "lastMicrophoneID") != nil
+        applySavedDevices()
+
+        let center = NotificationCenter.default
+        for name in [AVCaptureDevice.wasConnectedNotification, AVCaptureDevice.wasDisconnectedNotification] {
+            deviceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.devicesChanged() }
+            })
+        }
+    }
+
+    private func devicesChanged() {
+        guard !isRecording, !isBusy else { return }
+        cameras = WebcamCaptureEngine.availableCameras()
+        microphones = WebcamCaptureEngine.availableMicrophones()
+        restoringDevices = true
+        if let id = selectedCameraID, !cameras.contains(where: { $0.uniqueID == id }) {
+            selectedCameraID = nil
+            waitingForCamera = defaults.string(forKey: "lastCameraID").map { !$0.isEmpty } ?? false
+        }
+        if let id = selectedMicrophoneID, !microphones.contains(where: { $0.uniqueID == id }) {
+            selectedMicrophoneID = AVCaptureDevice.default(for: .audio)?.uniqueID
+            waitingForMicrophone = defaults.string(forKey: "lastMicrophoneID").map { !$0.isEmpty } ?? false
+        }
+        restoringDevices = false
+        applySavedDevices()
+    }
+
+    /// Internal (not private) for the `TAKESHOT_TEST_SETUP` self-test.
+    func applySavedDevices() {
+        restoringDevices = true
+        defer { restoringDevices = false }
+        func match(_ list: [AVCaptureDevice], id: String, name: String?) -> AVCaptureDevice? {
+            list.first { $0.uniqueID == id } ?? name.flatMap { n in list.first { $0.localizedName == n } }
+        }
+        if waitingForCamera, let id = defaults.string(forKey: "lastCameraID") {
+            if id.isEmpty {
+                selectedCameraID = nil
+                waitingForCamera = false
+            } else if let device = match(cameras, id: id, name: defaults.string(forKey: "lastCameraName")) {
+                selectedCameraID = device.uniqueID
+                waitingForCamera = false
+            }
+        }
+        if waitingForMicrophone, let id = defaults.string(forKey: "lastMicrophoneID") {
+            if id.isEmpty {
+                selectedMicrophoneID = nil
+                waitingForMicrophone = false
+            } else if let device = match(microphones, id: id, name: defaults.string(forKey: "lastMicrophoneName")) {
+                selectedMicrophoneID = device.uniqueID
+                waitingForMicrophone = false
+            }
+        }
+    }
+
+    private func saveSetup(displayID: CGDirectDisplayID?) {
+        guard ProcessInfo.processInfo.environment["TAKESHOT_AUTO_RECORD_TEST"] == nil else { return }
+        defaults.set(sourceMode.rawValue, forKey: "lastSourceMode")
+        defaults.set(systemAudioEnabled, forKey: "lastSystemAudio")
+        if sourceMode == .display, let displayID { defaults.set(Int(displayID), forKey: "lastDisplayID") }
+        if sourceMode == .area, let display = selectedAreaDisplay, let r = selectedAreaRect {
+            defaults.set([Double(display.displayID), r.minX, r.minY, r.width, r.height], forKey: "lastArea")
+        }
+        defaults.set(selectedCameraID ?? "", forKey: "lastCameraID")
+        defaults.set(cameras.first { $0.uniqueID == selectedCameraID }?.localizedName, forKey: "lastCameraName")
+        defaults.set(selectedMicrophoneID ?? "", forKey: "lastMicrophoneID")
+        defaults.set(microphones.first { $0.uniqueID == selectedMicrophoneID }?.localizedName, forKey: "lastMicrophoneName")
     }
 
     func pickArea(startImmediately: Bool = false) {
@@ -149,6 +267,8 @@ final class RecorderViewModel: ObservableObject {
     /// Shows/hides the floating camera bubble so you can frame yourself
     /// before and during recording.
     func updateCameraPreview() {
+        // The setup self-test picks cameras without turning one on.
+        if ProcessInfo.processInfo.environment["TAKESHOT_TEST_SETUP"] != nil { return }
         let engine = WebcamCaptureEngine.shared
         if let cameraID = selectedCameraID, AppSettings.shared.showCameraPreview {
             engine.configure(cameraID: cameraID, microphoneID: isRecording ? selectedMicrophoneID : nil)
@@ -206,13 +326,24 @@ final class RecorderViewModel: ObservableObject {
     /// Set by the debug auto-record hook to skip the countdown.
     var countdownOverride: Int?
 
+    /// The "Before you record" permissions check runs at most once per launch, so
+    /// "Record Anyway" isn't asked again on every take.
+    private static var permissionsCheckedThisLaunch = false
+
     private func startRecording() {
         guard !isCountingDown, let (config, displayID) = makeConfiguration() else { return }
+        if countdownOverride == nil, !Self.permissionsCheckedThisLaunch,
+           !Permission.missingBeforeRecording(recordKeystrokes: config.recordKeystrokes).isEmpty {
+            Self.permissionsCheckedThisLaunch = true
+            PermissionsWindow.show(mode: .beforeRecording) { [weak self] in self?.startRecording() }
+            return
+        }
         begin(config: config, displayID: displayID, countdown: countdownOverride ?? AppSettings.shared.countdownSeconds)
     }
 
     private func begin(config: RecordingConfiguration, displayID: CGDirectDisplayID?, countdown: Int) {
         let settings = AppSettings.shared
+        saveSetup(displayID: displayID)
         lastConfig = config
         lastDisplayID = displayID
         session = RecordingSession()
@@ -404,6 +535,7 @@ struct RecordControlBar: View {
             .fixedSize()
             .modifier(SettingsOpenerInstaller())
             .onAppear {
+                recorder.restoreLastSetup()
                 recorder.loadDisplays()
                 recorder.loadWindows()
                 recorder.loadDevices()
@@ -652,6 +784,7 @@ struct RecordControlBar: View {
                     Divider()
                     Button("Recordings…") { openWindow(id: "projects"); NSApp.activate(ignoringOtherApps: true) }
                     Button("Settings…") { openAppSettings() }
+                    Button("Permissions…") { PermissionsWindow.show() }
                     Button("Check for Updates…") { AppUpdater.shared.checkForUpdates() }
                     Divider()
                     SupportButton()
