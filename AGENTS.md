@@ -34,8 +34,8 @@ only image files of at least 1920 px are offered (`Wallpaper.all`); never fall b
 - The repository is `~/Desktop/takeshot`. Its git history was restarted at version 0.3.0, so
   `CHANGELOG.md` is the record of everything before that.
 
-## Current state (version 0.4.1)
-- **Version:** 0.4.1 (0.4.0 was the first public release), installed at `/Applications/Takeshot.app`. Recordings live in
+## Current state (version 0.4.2)
+- **Version:** 0.4.2 (0.4.0 was the first public release), installed at `/Applications/Takeshot.app`. Recordings live in
   `~/Movies/Takeshot`.
 - **Works and tested:**
   - recording: displays, windows, areas, camera, mic, system audio, pause/resume
