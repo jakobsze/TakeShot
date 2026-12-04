@@ -153,6 +153,9 @@ recording; deleted after a successful save).
   `TAKESHOT_TEST_PERMISSIONS_MISSING=accessibility,inputMonitoring` (makes those read as missing).
   `TAKESHOT_TEST_KEYSTROKES=1` (typed-text overlay self-test: logs `KEYTEST:` lines and quits).
   `TAKESHOT_TEST_CROP=1` (crop handle maths and Ratio presets: `CROPTEST:` PASS/FAIL lines).
+  Crop editor (`RectEditorView`): drags must use its named coordinate space (the views move while
+  dragged); the crop commits on release (`commitWhileDragging: false`) because a crop change
+  rebuilds the composition. "Lock ratio" = `@AppStorage("cropLockRatio")`.
   `TAKESHOT_TEST_SETUP=1` (remembered camera/mic: `SETUPTEST:` lines; needs 2 cameras; never
   turns a camera on; puts the saved `last*` keys back). `TAKESHOT_TEST_PILL=1` (pill fade:
   opens/closes its own windows for ~5 s, brings Takeshot to the front, `PILLTEST:` lines).

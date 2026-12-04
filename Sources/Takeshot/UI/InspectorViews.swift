@@ -247,6 +247,8 @@ extension BackgroundInspector {
 private struct FrameInspector: View {
     @ObservedObject var model: EditorModel
     @State private var frame: CGImage?
+    /// "Lock ratio" in the crop group: every drag and W/H edit keeps the crop's current shape.
+    @AppStorage("cropLockRatio") private var lockRatio = false
 
     var body: some View {
         let style = model.project.style
@@ -284,14 +286,15 @@ private struct FrameInspector: View {
                 RectEditorView(image: frame, aspect: aspect, rect: Binding(
                     get: { style.cropRect },
                     set: { r in model.updateStyle("crop") { $0.cropRect = r } }
-                ))
-                CropPixelFields(rect: style.cropRect, size: model.renderState.recordingSize) { r in
+                ), commitWhileDragging: false, lockAspect: lockRatio)
+                CropPixelFields(rect: style.cropRect, size: model.renderState.recordingSize, lockRatio: lockRatio) { r in
                     model.updateStyle("crop") { $0.cropRect = r }
                 }
                 HStack {
                     Menu("Ratio") {
                         ForEach(CropPixelFields.ratios, id: \.title) { ratio in
                             Button(ratio.title) {
+                                lockRatio = true
                                 model.updateStyle {
                                     $0.cropRect = CropPixelFields.fit(ratio: ratio.value, around: style.cropRect, size: model.renderState.recordingSize)
                                 }
@@ -299,11 +302,18 @@ private struct FrameInspector: View {
                         }
                     }
                     .fixedSize()
+                    Toggle(isOn: $lockRatio) {
+                        Label("Lock ratio", systemImage: lockRatio ? "lock.fill" : "lock.open")
+                    }
+                    .toggleStyle(.button)
+                    .help("Keep the crop's shape while you drag a side or corner or type W/H")
                     Spacer()
                     Button("Reset crop") { model.updateStyle { $0.cropRect = CGRect(x: 0, y: 0, width: 1, height: 1) } }
                         .disabled(style.cropRect == CGRect(x: 0, y: 0, width: 1, height: 1))
                 }
-                Text("Drag a side or corner. ⇧ keeps the shape, ⌥ crops both sides evenly.")
+                Text(lockRatio
+                     ? "Drag a side or corner; the shape stays. ⌥ crops both sides evenly."
+                     : "Drag a side or corner. ⇧ keeps the shape, ⌥ crops both sides evenly.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -974,6 +984,8 @@ private struct SelectionInspector: View {
 struct CropPixelFields: View {
     let rect: CGRect
     let size: CGSize
+    /// Typing W changes H (and the other way round) so the shape stays.
+    var lockRatio = false
     let onChange: (CGRect) -> Void
 
     static let ratios: [(title: String, value: CGFloat)] = [
@@ -999,6 +1011,13 @@ struct CropPixelFields: View {
         guard size.width > 0, size.height > 0 else { return }
         let W = Int(size.width), H = Int(size.height), minPx = 16
         var nw = min(max(minPx, w ?? px.w), W), nh = min(max(minPx, h ?? px.h), H)
+        if lockRatio, px.w > 0, px.h > 0 {
+            let ratio = Double(px.w) / Double(px.h)
+            if w != nil { nh = Int((Double(nw) / ratio).rounded()) } else if h != nil { nw = Int((Double(nh) * ratio).rounded()) }
+            // Too big for the recording: shrink both, keeping the shape.
+            let fit = min(1, Double(W) / Double(nw), Double(H) / Double(nh))
+            nw = max(minPx, Int((Double(nw) * fit).rounded())); nh = max(minPx, Int((Double(nh) * fit).rounded()))
+        }
         var nx = min(max(0, x ?? px.x), W - nw), ny = min(max(0, y ?? px.y), H - nh)
         nw = min(nw, W - nx); nh = min(nh, H - ny)
         nx = max(0, nx); ny = max(0, ny)
@@ -1025,12 +1044,37 @@ struct CropPixelFields: View {
     private func field(_ label: String, _ value: Int, _ commit: @escaping (Int) -> Void) -> some View {
         HStack(spacing: 4) {
             Text(label).foregroundStyle(.secondary).frame(width: 14, alignment: .leading)
-            TextField(label, value: Binding(get: { value }, set: { commit($0) }), format: .number.grouping(.never))
-                .textFieldStyle(.roundedBorder)
-                .labelsHidden()
-                .multilineTextAlignment(.trailing)
-                .frame(width: 70)
+            CropPixelField(label: label, value: value, commit: commit)
             Text("px").foregroundStyle(.secondary)
         }
+    }
+}
+
+/// One crop number. It is applied on Return or when the field loses focus, not on every
+/// keystroke: half-typed values ("1" on the way to "1920") briefly made a 16 px crop, and with
+/// "Lock ratio" on the rounding at that size turned the crop square.
+private struct CropPixelField: View {
+    let label: String
+    let value: Int
+    let commit: (Int) -> Void
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        TextField(label, text: $text)
+            .textFieldStyle(.roundedBorder)
+            .labelsHidden()
+            .multilineTextAlignment(.trailing)
+            .frame(width: 70)
+            .focused($focused)
+            .onAppear { text = String(value) }
+            .onChange(of: value) { v in if !focused { text = String(v) } }
+            .onChange(of: focused) { f in if !f { apply() } }
+            .onSubmit { apply() }
+    }
+
+    private func apply() {
+        let digits = text.filter(\.isNumber)
+        if let n = Int(digits), n != value { commit(n) } else { text = String(value) }
     }
 }

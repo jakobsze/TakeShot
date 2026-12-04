@@ -117,6 +117,15 @@ enum DebugHooks {
             check("left edge past right", r, inside(r) && near(r.width, 0.03) && near(r.maxX, 0.6))
             r = RectEditorView.resize(start, edges: [.left, .top], dx: -1, dy: -1, keepAspect: false, fromCenter: false)
             check("corner past top-left", r, near(r.minX, 0) && near(r.minY, 0) && near(r.maxX, 0.6) && near(r.maxY, 0.5))
+            let shape = start.width / start.height
+            r = RectEditorView.resize(start, edges: [.left], dx: -0.1, dy: 0, keepAspect: true, fromCenter: false)
+            check("locked: left edge", r, near(r.width / r.height, shape) && near(r.maxX, 0.6) && near(r.midY, start.midY) && near(r.width, 0.5))
+            r = RectEditorView.resize(start, edges: [.top], dx: 0, dy: 0.05, keepAspect: true, fromCenter: false)
+            check("locked: top edge", r, near(r.width / r.height, shape) && near(r.maxY, 0.5) && near(r.midX, start.midX) && near(r.height, 0.25))
+            r = RectEditorView.resize(start, edges: [.right], dx: 1, dy: 0, keepAspect: true, fromCenter: false)
+            check("locked: right edge past frame", r, inside(r) && near(r.width / r.height, shape) && near(r.minX, 0.2))
+            r = RectEditorView.resize(start, edges: [.bottom], dx: 0, dy: 0.1, keepAspect: true, fromCenter: true)
+            check("locked: bottom edge + option", r, near(r.width / r.height, shape) && near(r.midX, start.midX) && near(r.midY, start.midY))
             let size = CGSize(width: 3456, height: 2234)
             for ratio in CropPixelFields.ratios {
                 r = CropPixelFields.fit(ratio: ratio.value, around: start, size: size)
