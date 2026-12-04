@@ -336,6 +336,18 @@ struct KeystrokeTrack {
             let special = Self.specialKeyName(e.keyCode ?? -1)
             let char = (e.chars ?? "").uppercased()
 
+            // While text is being typed, Space adds a space and ⌫ removes the last character
+            // (⌦ just keeps the text up). With no text on screen they still show as key badges.
+            let plain = !(cmd || ctrl || opt)
+            if plain, let code = e.keyCode, [49, 51, 117].contains(code),
+               var last = typing.last, t < last.end {
+                if code == 49 { last.label = String((last.label + " ").suffix(28)) }
+                if code == 51, !last.label.isEmpty { last.label.removeLast() }
+                last.end = t + 1.0
+                typing[typing.count - 1] = last
+                continue
+            }
+
             if cmd || ctrl || opt || special != nil {
                 var parts: [String] = []
                 if ctrl { parts.append("⌃") }

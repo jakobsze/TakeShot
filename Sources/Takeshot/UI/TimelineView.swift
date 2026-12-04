@@ -296,7 +296,9 @@ struct EditorTimeline: View {
             .offset(x: w - 8)
         }
         .frame(width: w, height: clipHeight)
-        .offset(x: x0)
+        // contentShape and the tap must come before .offset: after it, the hit area stays at
+        // x = 0, so every segment's clickable area sat at the start of the track and the last
+        // (topmost) segment swallowed clicks meant for the others.
         .contentShape(Rectangle())
         .onTapGesture(coordinateSpace: .named("timeline")) { p in
             model.select(.clip(clip.id), extend: extendSelection)
@@ -304,6 +306,7 @@ struct EditorTimeline: View {
             model.seek(to: time(atX: p.x))
         }
         .help("Segment: drag edges to trim, ⌘B to split, ⌫ to delete. Shift-click to select several.")
+        .offset(x: x0)
     }
 
     private func edgeHandle(alignment: Alignment, onDrag: @escaping (CGFloat) -> Void) -> some View {

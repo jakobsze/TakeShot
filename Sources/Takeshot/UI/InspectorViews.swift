@@ -285,12 +285,26 @@ private struct FrameInspector: View {
                     get: { style.cropRect },
                     set: { r in model.updateStyle("crop") { $0.cropRect = r } }
                 ))
+                CropPixelFields(rect: style.cropRect, size: model.renderState.recordingSize) { r in
+                    model.updateStyle("crop") { $0.cropRect = r }
+                }
                 HStack {
-                    Text(String(format: "%.0f%% × %.0f%%", style.cropW * 100, style.cropH * 100)).font(.caption).foregroundStyle(.secondary)
+                    Menu("Ratio") {
+                        ForEach(CropPixelFields.ratios, id: \.title) { ratio in
+                            Button(ratio.title) {
+                                model.updateStyle {
+                                    $0.cropRect = CropPixelFields.fit(ratio: ratio.value, around: style.cropRect, size: model.renderState.recordingSize)
+                                }
+                            }
+                        }
+                    }
+                    .fixedSize()
                     Spacer()
                     Button("Reset crop") { model.updateStyle { $0.cropRect = CGRect(x: 0, y: 0, width: 1, height: 1) } }
                         .disabled(style.cropRect == CGRect(x: 0, y: 0, width: 1, height: 1))
                 }
+                Text("Drag a side or corner. ⇧ keeps the shape, ⌥ crops both sides evenly.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .task {
@@ -950,6 +964,73 @@ private struct SelectionInspector: View {
                 Button("End at playhead") { set(start, max(model.sourceTimeAtPlayhead, start + 0.2)) }
             }
             .controlSize(.small)
+        }
+    }
+}
+
+
+/// The crop in pixels of the recording: X, Y, width, height. Typing a value changes the crop;
+/// dragging the handles updates the fields. Values are clamped to the recording.
+struct CropPixelFields: View {
+    let rect: CGRect
+    let size: CGSize
+    let onChange: (CGRect) -> Void
+
+    static let ratios: [(title: String, value: CGFloat)] = [
+        ("16:9", 16.0 / 9), ("9:16", 9.0 / 16), ("1:1", 1), ("4:3", 4.0 / 3), ("3:4", 3.0 / 4),
+    ]
+
+    /// The largest rect with this pixel ratio that fits the recording, centred on the current crop.
+    static func fit(ratio: CGFloat, around current: CGRect, size: CGSize) -> CGRect {
+        guard size.width > 0, size.height > 0 else { return current }
+        var w = size.width, h = w / ratio
+        if h > size.height { h = size.height; w = h * ratio }
+        let cx = current.midX * size.width, cy = current.midY * size.height
+        let x = min(max(0, cx - w / 2), size.width - w), y = min(max(0, cy - h / 2), size.height - h)
+        return CGRect(x: x / size.width, y: y / size.height, width: w / size.width, height: h / size.height)
+    }
+
+    private var px: (x: Int, y: Int, w: Int, h: Int) {
+        (Int((rect.minX * size.width).rounded()), Int((rect.minY * size.height).rounded()),
+         Int((rect.width * size.width).rounded()), Int((rect.height * size.height).rounded()))
+    }
+
+    private func set(x: Int? = nil, y: Int? = nil, w: Int? = nil, h: Int? = nil) {
+        guard size.width > 0, size.height > 0 else { return }
+        let W = Int(size.width), H = Int(size.height), minPx = 16
+        var nw = min(max(minPx, w ?? px.w), W), nh = min(max(minPx, h ?? px.h), H)
+        var nx = min(max(0, x ?? px.x), W - nw), ny = min(max(0, y ?? px.y), H - nh)
+        nw = min(nw, W - nx); nh = min(nh, H - ny)
+        nx = max(0, nx); ny = max(0, ny)
+        onChange(CGRect(x: CGFloat(nx) / size.width, y: CGFloat(ny) / size.height,
+                        width: CGFloat(nw) / size.width, height: CGFloat(nh) / size.height))
+    }
+
+    var body: some View {
+        Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+            GridRow {
+                field("X", px.x) { set(x: $0) }
+                field("Y", px.y) { set(y: $0) }
+            }
+            GridRow {
+                field("W", px.w) { set(w: $0) }
+                field("H", px.h) { set(h: $0) }
+            }
+        }
+        .font(.callout)
+        Text("Pixels of the recording (\(Int(size.width)) × \(Int(size.height)))")
+            .font(.caption).foregroundStyle(.secondary)
+    }
+
+    private func field(_ label: String, _ value: Int, _ commit: @escaping (Int) -> Void) -> some View {
+        HStack(spacing: 4) {
+            Text(label).foregroundStyle(.secondary).frame(width: 14, alignment: .leading)
+            TextField(label, value: Binding(get: { value }, set: { commit($0) }), format: .number.grouping(.never))
+                .textFieldStyle(.roundedBorder)
+                .labelsHidden()
+                .multilineTextAlignment(.trailing)
+                .frame(width: 70)
+            Text("px").foregroundStyle(.secondary)
         }
     }
 }

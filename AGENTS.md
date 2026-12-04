@@ -149,6 +149,18 @@ recording; deleted after a successful save).
   `TAKESHOT_OPEN_WINDOW=projects|settings`, `TAKESHOT_AUTO_EXPORT=1`, `TAKESHOT_TEST_HOVER=<s>` (timeline hover preview),
   `TAKESHOT_TEST_DOCK_GUIDES=left:start` (shows the pill's drag guides with that target),
   `TAKESHOT_TEST_DRAG=fromX,fromY,toX,toY` (posts a real mouse drag; needs Accessibility).
+  `TAKESHOT_TEST_PERMISSIONS=1|record` (opens the Permissions window, general or "Before you record"),
+  `TAKESHOT_TEST_PERMISSIONS_MISSING=accessibility,inputMonitoring` (makes those read as missing).
+  `TAKESHOT_TEST_KEYSTROKES=1` (typed-text overlay self-test: logs `KEYTEST:` lines and quits).
+  `TAKESHOT_TEST_CROP=1` (crop handle maths and Ratio presets: `CROPTEST:` PASS/FAIL lines).
+  `TAKESHOT_TEST_SETUP=1` (remembered camera/mic: `SETUPTEST:` lines; needs 2 cameras; never
+  turns a camera on; puts the saved `last*` keys back). `TAKESHOT_TEST_PILL=1` (pill fade:
+  opens/closes its own windows for ~5 s, brings Takeshot to the front, `PILLTEST:` lines).
+- The pill fades out while one of our titled windows is key and Takeshot is active (`AppDelegate`
+  "Pill auto-hide"); the last recording setup (source, display/area, camera, mic, system audio) is
+  saved at record start and restored on launch (`RecorderViewModel` "Remembered setup").
+- Permissions are asked for in `UI/PermissionsWindow.swift` (first launch, before Record once per launch,
+  pill gear menu, Settings → General), never mid-recording.
 - Render test extras: `TAKESHOT_RENDER_TEST_SHORT=<px>` (canvas short side),
   `TAKESHOT_RENDER_TEST_PREVIEW=1` (preview scaling mode), `TAKESHOT_RENDER_TEST_NO_EXPORT=1`.
 - Editor preview size comes from `AppSettings.previewQuality` (default 1440p, menu in the playback
@@ -270,7 +282,10 @@ recording; deleted after a successful save).
   Commit the bumped `Resources/Info.plist`, then tag and push first.
 - Release: copy `release.config.example` to `release.config`, fill in `FEED_URL` and
   `DOWNLOAD_URL_PREFIX`, run `./scripts/release.sh 0.3.1`, and upload `release/appcast.xml` plus
-  the zip. The first run shows a Keychain prompt for the signing key; choose "Always Allow".
+  the zip. `generate_appcast` is on the signing key's Access Control list in Keychain Access, so
+  it signs without a prompt (shells run by an AI assistant cannot show Keychain prompts; if the
+  binary path changes, add it there again). `release.sh` exits 0 even when the appcast step
+  fails, so check that `release/appcast.xml` lists the new version before publishing.
 - Other Macs will only open the app once it is signed with a Developer ID certificate and
   notarized. The script does both automatically when the certificate and `NOTARY_PROFILE` exist.
 - Local test of the whole flow: serve `release/` with `python3 -m http.server 8765`, give an older
@@ -286,10 +301,12 @@ recording; deleted after a successful save).
   - The page has short, user-facing notes written from `CHANGELOG.md`, which stays local only.
     Keep internal details out, and use versions, not dates.
 
-## Website (`docs/`, live at https://takeshot.co; `docs/` is not committed: it holds the paid OT Sono font files)
+## Website (`docs/`, live at https://takeshot.co; SEO: canonical/OG/JSON-LD in each page head,
+  `sitemap.xml` (bump `lastmod` when a page changes), `llms.txt` + `llms-full.txt` for AI
+  assistants (keep them in step with the page and version); `docs/` is not committed: it holds the paid OT Sono font files)
 - `index.html` is the landing page (v7: v6's sections in an OT Sono / dark-and-light bands /
   orange-accent style). OT Sono is a paid font Matt holds a licence for; its files are in
-  `docs/assets/fonts/` (Regular, Medium, Semibold `.woff2`). The secondary pages still use Inter. `v1.html` to `v6.html` are earlier designs kept for comparison. The hero laptop is a photo (`assets/macbook.png`, 2574 × 1568). The live
+  `docs/assets/fonts/` (Regular, Medium, Semibold `.woff2`). The secondary pages still use Inter. `v1.html` to `v6.html` are earlier designs kept for comparison. A "dashboard"-style redesign (website `v8.html` and an app mockup `design/app-v2.html`) was tried on 2026-12-04 and removed at Matt's request; the live design stays v7. The hero laptop is a photo (`assets/macbook.png`, 2574 × 1568). The live
   screen `.display` sits on the photo's screen area, measured from Matt's white-screen copy of the
   same image: left 5.905%, top 0.957%, width 88.228%, height 93.75%, corners 2.026% / 3.129%
   (46 px). `changelog.html` holds release notes and plans. `feedback.html` is the feedback form. `assets/site.css` is the shared style for the secondary pages; the landing page keeps its
@@ -325,7 +342,8 @@ recording; deleted after a successful save).
   server s149.cyber-folks.pl, IP 195.78.67.17, DirectAdmin, with his other sites). Web root:
   `domains/takeshot.co/public_html` = the live pages + `assets/` (no v1–v6), uploaded as a zip in
   the DirectAdmin file manager and unpacked there. To update: zip `index.html changelog.html
-  feedback.html privacy.html google89a46b081ca8303a.html assets` from `docs/`, upload, "Rozpakuj". HTTPS: free Let's Encrypt
+  feedback.html privacy.html google89a46b081ca8303a.html robots.txt sitemap.xml llms.txt
+  llms-full.txt assets` from `docs/`, upload, "Rozpakuj". HTTPS: free Let's Encrypt
   via DirectAdmin "auto_Keeper" (Certyfikaty SSL; untick mail.takeshot.co), then tick "Wymuś
   przekierowanie strony na https". The app's privacy link (`ProjectsWindow.swift`), the GA4 web
   stream ("Takeshot website") and privacy.html's Hosting section all point at takeshot.co /
@@ -335,7 +353,8 @@ recording; deleted after a successful save).
   `.github/workflows/pages.yml` was removed.
 - Preview: the `takeshot-landing` config in `~/Desktop/.claude/launch.json` serves a copy of
   `docs/` from a session scratchpad, because the preview server can't read `~/Desktop`. Copy
-  `docs/` there again before previewing.
+  `docs/` there again before previewing. A second config, `takeshot-docs` (port 8091), serves
+  another scratchpad copy of `docs/`.
 
 ## Support / donations
 - `App/Support.swift`, built from the project's Figma designs:

@@ -148,6 +148,8 @@ actor FrameGrabber {
 }
 
 /// Shows a recording frame with an editable normalized rect (crop, masks).
+/// Drag inside to move; drag any of the 4 corners or 4 edges to resize that side.
+/// While resizing, ⇧ keeps the shape (corners) and ⌥ resizes both sides evenly from the centre.
 struct RectEditorView: View {
     let image: CGImage?
     let aspect: CGFloat
@@ -156,6 +158,17 @@ struct RectEditorView: View {
     var dimOutside = true
 
     @State private var dragStart: CGRect?
+
+    /// Which sides a handle moves.
+    struct Edges: OptionSet, Hashable {
+        let rawValue: Int
+        static let left = Edges(rawValue: 1), right = Edges(rawValue: 2), top = Edges(rawValue: 4), bottom = Edges(rawValue: 8)
+    }
+
+    private static let handles: [Edges] = [
+        [.left, .top], [.top], [.right, .top], [.right],
+        [.right, .bottom], [.bottom], [.left, .bottom], [.left],
+    ]
 
     var body: some View {
         GeometryReader { geo in
@@ -178,7 +191,7 @@ struct RectEditorView: View {
                     .strokeBorder(tint, lineWidth: 2)
                     .background(tint.opacity(dimOutside ? 0 : 0.25))
                     .frame(width: max(4, r.width), height: max(4, r.height))
-                    .offset(x: r.minX, y: r.minY)
+                    .contentShape(Rectangle())
                     .gesture(DragGesture(minimumDistance: 1).onChanged { v in
                         let start = dragStart ?? rect
                         dragStart = start
@@ -187,23 +200,95 @@ struct RectEditorView: View {
                         n.origin.y = min(max(0, start.minY + v.translation.height / size.height), 1 - start.height)
                         rect = n
                     }.onEnded { _ in dragStart = nil })
-                Circle()
-                    .fill(Color.white)
-                    .overlay(Circle().stroke(tint, lineWidth: 2))
-                    .frame(width: 14, height: 14)
-                    .offset(x: r.maxX - 7, y: r.maxY - 7)
-                    .gesture(DragGesture(minimumDistance: 1).onChanged { v in
-                        let start = dragStart ?? rect
-                        dragStart = start
-                        var n = start
-                        n.size.width = min(max(0.03, start.width + v.translation.width / size.width), 1 - start.minX)
-                        n.size.height = min(max(0.03, start.height + v.translation.height / size.height), 1 - start.minY)
-                        rect = n
-                    }.onEnded { _ in dragStart = nil })
+                    .offset(x: r.minX, y: r.minY)
+                ForEach(Self.handles, id: \.rawValue) { edges in
+                    handle(edges, in: r, size: size)
+                }
             }
         }
         .aspectRatio(aspect, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+
+    private func handle(_ edges: Edges, in r: CGRect, size: CGSize) -> some View {
+        let corner = (edges.contains(.left) || edges.contains(.right)) && (edges.contains(.top) || edges.contains(.bottom))
+        let cx = edges.contains(.left) ? r.minX : (edges.contains(.right) ? r.maxX : r.midX)
+        let cy = edges.contains(.top) ? r.minY : (edges.contains(.bottom) ? r.maxY : r.midY)
+        let vertical = edges == .left || edges == .right
+        let hit: CGFloat = 16
+        return ZStack {
+            Color.white.opacity(0.001)
+            if corner {
+                Circle().fill(Color.white).overlay(Circle().stroke(tint, lineWidth: 2)).frame(width: 12, height: 12)
+            } else {
+                Capsule().fill(Color.white).overlay(Capsule().stroke(tint, lineWidth: 1.5))
+                    .frame(width: vertical ? 5 : 18, height: vertical ? 18 : 5)
+            }
+        }
+        .frame(width: hit, height: hit)
+        .contentShape(Rectangle())
+        .onHover { inside in
+            let cursor: NSCursor = vertical ? .resizeLeftRight : (edges == .top || edges == .bottom ? .resizeUpDown : .crosshair)
+            if inside { cursor.push() } else { NSCursor.pop() }
+        }
+        .gesture(DragGesture(minimumDistance: 1).onChanged { v in
+            let start = dragStart ?? rect
+            dragStart = start
+            let flags = NSEvent.modifierFlags
+            rect = Self.resize(start, edges: edges,
+                               dx: v.translation.width / max(1, size.width),
+                               dy: v.translation.height / max(1, size.height),
+                               keepAspect: corner && flags.contains(.shift),
+                               fromCenter: flags.contains(.option))
+        }.onEnded { _ in dragStart = nil })
+        .offset(x: cx - hit / 2, y: cy - hit / 2)
+    }
+
+    /// The rect after dragging `edges` by (dx, dy), in normalized 0…1 units; stays inside the
+    /// frame and at least 3% on each side.
+    static func resize(_ start: CGRect, edges: Edges, dx: CGFloat, dy: CGFloat, keepAspect: Bool, fromCenter: Bool) -> CGRect {
+        let minSize: CGFloat = 0.03
+        var x0 = start.minX, x1 = start.maxX, y0 = start.minY, y1 = start.maxY
+        if edges.contains(.left) { x0 += dx; if fromCenter { x1 -= dx } }
+        if edges.contains(.right) { x1 += dx; if fromCenter { x0 -= dx } }
+        if edges.contains(.top) { y0 += dy; if fromCenter { y1 -= dy } }
+        if edges.contains(.bottom) { y1 += dy; if fromCenter { y0 -= dy } }
+
+        if keepAspect, start.width > 0, start.height > 0 {
+            // Scale both sides by the larger change, anchored at the opposite corner (or centre).
+            let scale = max((x1 - x0) / start.width, (y1 - y0) / start.height)
+            let w = start.width * scale, h = start.height * scale
+            if fromCenter {
+                x0 = start.midX - w / 2; x1 = start.midX + w / 2; y0 = start.midY - h / 2; y1 = start.midY + h / 2
+            } else {
+                if edges.contains(.left) { x0 = x1 - w } else { x1 = x0 + w }
+                if edges.contains(.top) { y0 = y1 - h } else { y1 = y0 + h }
+            }
+            // Shrink back evenly if that pushed past the frame or below the minimum.
+            var fit: CGFloat = 1
+            if x0 < 0 { fit = min(fit, (fromCenter ? start.midX * 2 : x1) / w) }
+            if x1 > 1 { fit = min(fit, (fromCenter ? (1 - start.midX) * 2 : 1 - x0) / w) }
+            if y0 < 0 { fit = min(fit, (fromCenter ? start.midY * 2 : y1) / h) }
+            if y1 > 1 { fit = min(fit, (fromCenter ? (1 - start.midY) * 2 : 1 - y0) / h) }
+            let grow = max(1, minSize / max(0.0001, min(w, h) * fit))
+            let fw = w * fit * grow, fh = h * fit * grow
+            if fromCenter {
+                x0 = start.midX - fw / 2; x1 = start.midX + fw / 2; y0 = start.midY - fh / 2; y1 = start.midY + fh / 2
+            } else {
+                if edges.contains(.left) { x0 = x1 - fw } else { x1 = x0 + fw }
+                if edges.contains(.top) { y0 = y1 - fh } else { y1 = y0 + fh }
+            }
+        }
+
+        x0 = max(0, x0); y0 = max(0, y0); x1 = min(1, x1); y1 = min(1, y1)
+        if x1 - x0 < minSize {
+            if edges.contains(.left) && !edges.contains(.right) { x0 = x1 - minSize } else { x1 = x0 + minSize }
+        }
+        if y1 - y0 < minSize {
+            if edges.contains(.top) && !edges.contains(.bottom) { y0 = y1 - minSize } else { y1 = y0 + minSize }
+        }
+        x0 = max(0, min(x0, 1 - minSize)); y0 = max(0, min(y0, 1 - minSize))
+        return CGRect(x: x0, y: y0, width: min(1, x1) - x0, height: min(1, y1) - y0)
     }
 }
 

@@ -68,6 +68,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             self.positionBar()
+            if ProcessInfo.processInfo.environment["TAKESHOT_TEST_PERMISSIONS"] == "1" {
+                PermissionsWindow.show()
+            } else if ProcessInfo.processInfo.environment["TAKESHOT_TEST_PERMISSIONS"] == "record" {
+                PermissionsWindow.show(mode: .beforeRecording) {}
+            } else {
+                PermissionsWindow.showOnFirstLaunchIfNeeded()
+            }
         }
         // Dev hook: show the drag guides with a highlighted target, e.g. "left:center".
         if let spec = ProcessInfo.processInfo.environment["TAKESHOT_TEST_DOCK_GUIDES"] {
@@ -103,10 +110,104 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         setUpStatusItem()
+        installPillAutoHide()
+        if ProcessInfo.processInfo.environment["TAKESHOT_TEST_PILL"] == "1" { runPillSelfTest() }
     }
 
     func hideMainWindow() {
         mainWindow?.orderOut(nil)
+    }
+
+    // MARK: - Pill auto-hide
+
+    // While one of Takeshot's own windows (editor, Recordings, Settings, Permissions…) is in front,
+    // the pill fades out so it doesn't float over the work; it comes back, in the same place, as
+    // soon as you switch to another app or close those windows. Never while recording (the pill
+    // is hidden then anyway). The menu-bar "New Recording" brings it back at any time.
+
+    private var pillObservers: [NSObjectProtocol] = []
+    private var pillFadedForAppWindows = false
+
+    private func installPillAutoHide() {
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification, NSWindow.willCloseNotification,
+            NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
+        ]
+        for name in names {
+            pillObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                // After the close/key change has settled, so keyWindow is the new one.
+                DispatchQueue.main.async { MainActor.assumeIsolated { AppDelegate.shared.updatePillVisibility() } }
+            })
+        }
+    }
+
+    /// A normal titled window of ours (not the pill, overlays, panels or the area picker).
+    private func isOwnContentWindow(_ window: NSWindow) -> Bool {
+        window !== mainWindow && window.isVisible && !(window is NSPanel)
+            && window.styleMask.contains(.titled) && window.level == .normal
+    }
+
+    func updatePillVisibility() {
+        guard let pill = mainWindow, stopAction == nil else { return }
+        let fade = NSApp.isActive && (NSApp.keyWindow.map(isOwnContentWindow) ?? false)
+        setPillFaded(fade, pill)
+    }
+
+    private func setPillFaded(_ fade: Bool, _ pill: NSWindow) {
+        guard fade != pillFadedForAppWindows else { return }
+        pillFadedForAppWindows = fade
+        pill.ignoresMouseEvents = fade
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.18
+            pill.animator().alphaValue = fade ? 0 : 1
+        }
+    }
+
+    /// Dev hook `TAKESHOT_TEST_PILL=1`: opens and closes our own windows, logs the pill's alpha
+    /// after each step as PILLTEST lines (0 = faded, 1 = shown) and quits. Takes about 5 s and
+    /// brings Takeshot to the front while it runs.
+    private func runPillSelfTest() {
+        var steps: [(String, CGFloat, () -> Void)] = []
+        var failed = 0
+        let doc = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 420, height: 260),
+                           styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        doc.title = "Pill test"
+        doc.isReleasedWhenClosed = false
+        steps.append(("own window in front", 0, { NSApp.activate(ignoringOtherApps: true); doc.makeKeyAndOrderFront(nil) }))
+        steps.append(("Permissions opened on top", 0, { PermissionsWindow.show() }))
+        steps.append(("Permissions closed, own window still open", 0, { PermissionsWindow.close() }))
+        steps.append(("last own window closed", 1, { doc.close() }))
+        steps.append(("own window open again", 0, { doc.makeKeyAndOrderFront(nil) }))
+        steps.append(("New Recording while it is open", 1, { self.newRecording() }))
+        // The pill never becomes key, so the window stays key and the pill stays until focus moves.
+        steps.append(("own window clicked again (pill stays, it was asked for)", 1, { doc.makeKeyAndOrderFront(nil) }))
+        steps.append(("focus moves to another own window", 0, { PermissionsWindow.show() }))
+        steps.append(("back to the first window", 0, { PermissionsWindow.close() }))
+        steps.append(("another app in front", 1, { NSApp.hide(nil) }))
+        func run(_ i: Int) {
+            guard i < steps.count else {
+                doc.close()
+                NSLog("PILLTEST: done, \(failed) failed")
+                exit(failed == 0 ? 0 : 1)
+            }
+            steps[i].2()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                let alpha = self.mainWindow?.alphaValue ?? -1
+                let ok = abs(alpha - steps[i].1) < 0.01
+                if !ok { failed += 1 }
+                NSLog("PILLTEST: \(ok ? "PASS" : "FAIL") \(steps[i].0): alpha %.2f (want %.0f)", alpha, steps[i].1)
+                if !ok { NSLog("PILLTEST:   active=\(NSApp.isActive) key=\(NSApp.keyWindow?.title ?? "nil") \(String(describing: NSApp.keyWindow.map { type(of: $0) })) keyIsPill=\(NSApp.keyWindow === self.mainWindow) faded=\(self.pillFadedForAppWindows) recording=\(self.stopAction != nil)") }
+                run(i + 1)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { run(0) }
+    }
+
+    /// Shows the pill now, even if a Takeshot window is in front.
+    private func showPillNow() {
+        guard let pill = mainWindow else { return }
+        setPillFaded(false, pill)
     }
 
     func registerMainWindow(_ window: NSWindow) {
@@ -366,6 +467,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         applyIdleIcon()
         applyIdleMenu()
         positionBar()
+        showPillNow()
         mainWindow?.makeKeyAndOrderFront(nil)
     }
 
@@ -379,6 +481,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func newRecording() {
         positionBar()
+        showPillNow()
         mainWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         menuActions?.showMainWindow()

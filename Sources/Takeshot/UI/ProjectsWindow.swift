@@ -300,6 +300,7 @@ struct SettingsView: View {
 
 private struct GeneralSettingsTab: View {
     @ObservedObject private var settings = AppSettings.shared
+    @StateObject private var permissions = PermissionsModel()
 
     var body: some View {
         Form {
@@ -321,7 +322,8 @@ private struct GeneralSettingsTab: View {
             }
             UpdateSettingsSection()
             Section("Permissions") {
-                Text("Screen Recording, Camera, Microphone, Accessibility (cursor tracking), Input Monitoring (keystrokes) and Speech Recognition (captions) are managed in System Settings.")
+                PermissionRows(model: permissions)
+                Text("Speech Recognition (captions) is asked for the first time you make captions. Screen Recording and Input Monitoring take effect after Takeshot restarts.")
                     .font(.callout).foregroundStyle(.secondary)
                 Button("Open Privacy & Security…") {
                     NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy")!)
@@ -329,7 +331,9 @@ private struct GeneralSettingsTab: View {
             }
         }
         .formStyle(.grouped)
-        .frame(height: 500)
+        .frame(height: 620)
+        .onAppear { permissions.start() }
+        .onDisappear { permissions.stop() }
     }
 }
 
