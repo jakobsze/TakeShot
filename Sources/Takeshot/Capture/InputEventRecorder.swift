@@ -93,6 +93,16 @@ final class InputEventRecorder {
 
     var isPaused: Bool { pauseStartedAt != nil }
 
+    /// Window recordings: notes the window's frame when it changed (skipped while paused).
+    func recordWindowFrame(_ r: CGRect) {
+        guard !isPaused else { return }
+        let t = max(0, sessionTime())
+        if let last = log.windowFrames?.last,
+           last.x == r.minX, last.y == r.minY, last.width == r.width, last.height == r.height { return }
+        if log.windowFrames == nil { log.windowFrames = [] }
+        log.windowFrames?.append(WindowFrameSample(t: t, x: r.minX, y: r.minY, width: r.width, height: r.height))
+    }
+
     func stop() {
         for tap in [mouseTap, keyTap].compactMap({ $0 }) {
             CGEvent.tapEnable(tap: tap.0, enable: false)

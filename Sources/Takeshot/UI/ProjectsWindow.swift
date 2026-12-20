@@ -103,7 +103,7 @@ struct ProjectsWindow: View {
             }
             if library.filtered.isEmpty {
                 VStack(spacing: 10) {
-                    Image(systemName: "film.stack").font(.system(size: 40)).foregroundStyle(.secondary)
+                    symbolImage("film.stack", size: 48).font(.system(size: 40)).foregroundStyle(.secondary)
                     Text(library.projects.isEmpty ? "No recordings yet" : "No matches").font(.headline)
                     Text("Recordings are saved to \(AppSettings.shared.projectsFolder.path)").font(.caption).foregroundStyle(.secondary)
                 }
@@ -118,6 +118,8 @@ struct ProjectsWindow: View {
             }
         }
         .frame(minWidth: 620, minHeight: 420)
+        .panelBackground()
+        .flatTitleBar()
         .navigationTitle("Recordings")
         .navigationSubtitle("\(library.projects.count) recordings")
         .searchable(text: $library.search, placement: .toolbar, prompt: "Search recordings")
@@ -125,18 +127,22 @@ struct ProjectsWindow: View {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
                     library.reload()
-                } label: { Label("Refresh", systemImage: "arrow.clockwise") }
-                    .help("Refresh")
+                } label: { Label("Refresh", symbol: "arrow.clockwise") }
+                    .toolbarButton()
+                    .tip("Refresh")
                 Button {
                     showCombine = true
-                } label: { Label("Combine", systemImage: "rectangle.stack.badge.plus") }
-                    .help("Combine several recordings (takes) into one project")
+                } label: { Label("Combine", symbol: "rectangle.stack.badge.plus") }
+                    .toolbarButton()
+                    .tip("Combine several recordings (takes) into one project")
                     .disabled(library.projects.count < 2)
                 Button {
                     NSWorkspace.shared.open(AppSettings.shared.projectsFolder)
-                } label: { Label("Show in Finder", systemImage: "folder") }
-                    .help("Open the recordings folder in Finder")
+                } label: { Label("Show in Finder", symbol: "folder") }
+                    .toolbarButton()
+                    .tip("Open the recordings folder in Finder")
             }
+            .flatItems()
         }
         .onAppear { library.reload() }
         .sheet(isPresented: $showCombine) {
@@ -199,8 +205,8 @@ private struct CombineTakesSheet: View {
                     if let index { chosen.remove(at: index) } else { chosen.append(project.folder) }
                 } label: {
                     HStack {
-                        Image(systemName: index.map { "\($0 + 1).circle.fill" } ?? "circle")
-                            .foregroundStyle(index == nil ? Color.secondary : Color.accentColor)
+                        symbolImage(index.map { "\($0 + 1).circle.fill" } ?? "circle")
+                            .foregroundStyle(index == nil ? Color.secondary : Theme.accent)
                         Text(project.name).lineLimit(1)
                         Spacer()
                         Text(formatTime(project.duration, tenths: false)).monospacedDigit().foregroundStyle(.secondary)
@@ -211,20 +217,22 @@ private struct CombineTakesSheet: View {
             }
             .frame(height: 280)
             if let error {
-                Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Label(error, symbol: "exclamationmark.triangle.fill").foregroundStyle(.orange)
             }
             HStack {
                 if working { ProgressView().controlSize(.small); Text("Combining…").foregroundStyle(.secondary) }
                 Spacer()
                 Button("Cancel") { isPresented = false }.keyboardShortcut(.cancelAction).disabled(working)
                 Button("Combine \(chosen.count) Recordings") { combine() }
-                    .buttonStyle(.borderedProminent)
+                    .prominentButton()
                     .keyboardShortcut(.defaultAction)
                     .disabled(chosen.count < 2 || working)
             }
         }
         .padding(20)
         .frame(width: 520)
+        .panelBackground()
+        .appStyle()
     }
 
     private func combine() {
@@ -284,15 +292,15 @@ struct SettingsView: View {
     var body: some View {
         TabView {
             GeneralSettingsTab()
-                .tabItem { Label("General", systemImage: "gearshape") }
+                .tabItem { Label("General", symbol: "gearshape") }
             RecordingSettingsTab()
-                .tabItem { Label("Recording", systemImage: "record.circle") }
+                .tabItem { Label("Recording", symbol: "record.circle") }
             NewProjectSettingsTab()
-                .tabItem { Label("New Projects", systemImage: "doc.badge.plus") }
+                .tabItem { Label("New Projects", symbol: "doc.badge.plus") }
             ShortcutsSettingsTab()
-                .tabItem { Label("Shortcuts", systemImage: "keyboard") }
+                .tabItem { Label("Shortcuts", symbol: "keyboard") }
             AccountsSettingsTab()
-                .tabItem { Label("Accounts", systemImage: "person.crop.circle") }
+                .tabItem { Label("Accounts", symbol: "person.crop.circle") }
         }
         .frame(width: 540)
     }
@@ -331,6 +339,7 @@ private struct GeneralSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .panelForm()
         .frame(height: 620)
         .onAppear { permissions.start() }
         .onDisappear { permissions.stop() }
@@ -373,6 +382,7 @@ private struct RecordingSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .panelForm()
         .frame(height: 520)
     }
 }
@@ -394,6 +404,7 @@ private struct NewProjectSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .panelForm()
         .frame(height: 200)
         .onAppear { presets = PresetStore.names() }
     }
@@ -431,6 +442,7 @@ private struct ShortcutsSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .panelForm()
         .frame(height: 440)
     }
 }
@@ -458,7 +470,7 @@ private struct AccountsSettingsTab: View {
                             }
                         }
                     } label: {
-                        Label(service.label, systemImage: service.icon)
+                        Label(service.label, symbol: service.icon)
                     }
                 }
                 .id(refresh)
@@ -470,10 +482,11 @@ private struct AccountsSettingsTab: View {
                 .font(.caption).foregroundStyle(.secondary)
             }
             if let error {
-                Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Label(error, symbol: "exclamationmark.triangle.fill").foregroundStyle(.orange)
             }
         }
         .formStyle(.grouped)
+        .panelForm()
         .frame(height: 300)
     }
 }

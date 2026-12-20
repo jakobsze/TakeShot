@@ -42,6 +42,10 @@ struct ZoomRange: Codable, Identifiable, Equatable {
     var motionBlur: Double?
 
     var target: CGPoint { CGPoint(x: targetX, y: targetY) }
+
+    /// How far (seconds) a zoom may reach before the video starts or after it ends. The camera
+    /// animates in that hidden time, so the video can open already zoomed in, or end zoomed in.
+    static let maxOverhang: Double = 5
 }
 
 enum MaskKind: String, Codable, CaseIterable {
@@ -267,6 +271,7 @@ struct Project: Codable {
     var layouts: [LayoutRange] = []
     var captions: [CaptionSegment] = []
     var cursorSizes: [CursorSizeRange] = []
+    var annotations: [Annotation] = []
     var export = ExportSettings()
 
     var displayFrame: CGRect {
@@ -373,6 +378,25 @@ struct ClipMap {
 
     func clip(atSource s: Double) -> Clip? {
         entries.first { s >= $0.clip.sourceStart && s <= $0.clip.sourceEnd }?.clip
+    }
+
+    /// Like `outputTimeClamped(atSource:)`, but times before the first clip are negative and
+    /// times after the last clip go past `outputDuration` (for zooms that reach outside the video).
+    func outputTimeExtended(atSource s: Double) -> Double {
+        if let first = entries.first, s < first.clip.sourceStart {
+            return (s - first.clip.sourceStart) / first.clip.speed
+        }
+        if let last = entries.last, s > last.clip.sourceEnd {
+            return outputDuration + (s - last.clip.sourceEnd) / last.clip.speed
+        }
+        return outputTimeClamped(atSource: s)
+    }
+
+    /// Inverse of `outputTimeExtended(atSource:)`.
+    func sourceTimeExtended(atOutput t: Double) -> Double {
+        if t < 0, let first = entries.first { return first.clip.sourceStart + t * first.clip.speed }
+        if t > outputDuration, let last = entries.last { return last.clip.sourceEnd + (t - outputDuration) * last.clip.speed }
+        return sourceTime(atOutput: t)
     }
 }
 

@@ -25,6 +25,8 @@ final class RecordingSession {
     /// Saves events and a draft project every few seconds, so a take can be
     /// recovered if the app stops mid-recording (see `ProjectRecovery`).
     private var checkpointTimer: Timer?
+    /// Window recordings: samples the window's position ~30×/s (see `InputEventLog.windowFrames`).
+    private var windowTimer: Timer?
 
     /// Seconds recorded so far, excluding pauses.
     var elapsed: Double {
@@ -35,6 +37,14 @@ final class RecordingSession {
     }
 
     func start(config: RecordingConfiguration) async throws {
+        var config = config
+        // The window list can be minutes old: if the window was moved or resized since,
+        // its stored frame is wrong and every click would land off by that much.
+        if case .window(let stale) = config.source,
+           let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
+           let fresh = content.windows.first(where: { $0.windowID == stale.windowID }) {
+            config.source = .window(fresh)
+        }
         let folder = ProjectPaths.newProjectFolder()
         self.folder = folder
         self.config = config
@@ -63,6 +73,7 @@ final class RecordingSession {
         cursorRecorder.start(folder: folder) { [inputRecorder] in inputRecorder.sessionTime() }
 
         try await screenEngine.start(source: config.source, config: config, outputURL: folder.appendingPathComponent("screen.mov"))
+        if case .window(let window) = config.source { startWindowTracking(windowID: window.windowID) }
         writeCheckpoint()
         let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.writeCheckpoint() }
@@ -85,7 +96,7 @@ final class RecordingSession {
     /// Writes events.json and the recovery draft (`ProjectRecovery.draftFileName`).
     private func writeCheckpoint() {
         guard let folder, let config else { return }
-        if let data = try? JSONEncoder().encode(inputRecorder.log) {
+        if let data = try? JSONEncoder().encode(Self.windowCompensated(inputRecorder.log, start: displayFrame)) {
             try? data.write(to: folder.appendingPathComponent("events.json"), options: .atomic)
         }
         var draft = Project(name: ProjectPaths.defaultName(for: config.source), duration: 0,
@@ -102,6 +113,37 @@ final class RecordingSession {
     private func stopCheckpoints() {
         checkpointTimer?.invalidate()
         checkpointTimer = nil
+        windowTimer?.invalidate()
+        windowTimer = nil
+    }
+
+    private func startWindowTracking(windowID: CGWindowID) {
+        let sample = { [inputRecorder] in
+            guard let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]])?.first,
+                  let dict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let r = CGRect(dictionaryRepresentation: dict) else { return }
+            inputRecorder.recordWindowFrame(r)
+        }
+        sample()
+        let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { _ in sample() }
+        RunLoop.main.add(timer, forMode: .common)
+        windowTimer = timer
+    }
+
+    /// The window capture keeps the window at the video's top-left wherever it goes, so
+    /// pointer positions are shifted by how far the window moved since the recording began
+    /// (`displayFrame` is its frame at the start). Raw positions stay in `windowFrames`' frame of reference.
+    static func windowCompensated(_ log: InputEventLog, start: CGRect) -> InputEventLog {
+        guard let frames = log.windowFrames, !frames.isEmpty else { return log }
+        var out = log
+        var i = 0
+        out.events = log.events.map { e in
+            while i + 1 < frames.count, frames[i + 1].t <= e.t { i += 1 }
+            let dx = frames[i].x - start.minX, dy = frames[i].y - start.minY
+            guard dx != 0 || dy != 0 else { return e }
+            return InputEvent(t: e.t, x: e.x - dx, y: e.y - dy, kind: e.kind, chars: e.chars, keyCode: e.keyCode, modifiers: e.modifiers)
+        }
+        return out
     }
 
     /// Leaves out Takeshot windows opened after recording started.
@@ -152,7 +194,7 @@ final class RecordingSession {
             webcamResult = await webcamEngine.stop()
         }
 
-        let events = inputRecorder.log
+        let events = Self.windowCompensated(inputRecorder.log, start: displayFrame)
         let data = try JSONEncoder().encode(events)
         try data.write(to: folder.appendingPathComponent("events.json"))
 

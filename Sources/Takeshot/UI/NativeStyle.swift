@@ -32,7 +32,9 @@ extension View {
     /// Floating-control surface: Liquid Glass on macOS 26+, HUD material before.
     @ViewBuilder
     func floatingSurface<S: Shape>(_ shape: S) -> some View {
-        if #available(macOS 26.0, *) {
+        if Theme.isGraphite {
+            self.background(shape.fill(Theme.panel.opacity(0.97))).overlay(shape.stroke(Color.white.opacity(0.12), lineWidth: 1))
+        } else if #available(macOS 26.0, *) {
             self.glassEffect(.regular, in: shape)
         } else {
             self.background(VisualEffectBackground(material: .hudWindow).clipShape(shape))
@@ -83,12 +85,26 @@ struct SettingsOpenerInstaller: ViewModifier {
 
 /// System colours for timeline tracks and badges.
 enum TrackColor {
-    static let clip = Color(nsColor: .systemYellow)
+    static let clip = Theme.isGraphite ? Color(white: 0.72) : Color(nsColor: .systemYellow)
     static let clipFast = Color(nsColor: .systemOrange)
     static let clipSlow = Color(nsColor: .systemTeal)
     static let zoom = Color(nsColor: .systemPurple)
     static let mask = Color(nsColor: .systemOrange)
+    static let annotation = Color(nsColor: .systemBlue)
     static let layout = Color(nsColor: .systemGreen)
     static let caption = Color(nsColor: .systemGray)
-    static let playhead = Color(nsColor: .systemRed)
+    static let playhead = Theme.isGraphite ? Color(white: 0.92) : Color(nsColor: .systemRed)
+    static let onPlayhead: Color = Theme.isGraphite ? .black : .white
+
+    /// Graphite's blocks are all grey (their icon has the track's colour); the selected one is orange.
+    static func fill(_ color: Color, selected: Bool) -> Color {
+        Theme.isGraphite ? (selected ? Theme.accent : Color(white: 0.17)) : color.opacity(selected ? 0.75 : 0.45)
+    }
+    static func border(_ color: Color, selected: Bool) -> Color {
+        Theme.isGraphite ? (selected ? .clear : Color.white.opacity(0.1)) : (selected ? .white : color)
+    }
+    static func text(selected: Bool) -> Color { Theme.isGraphite ? (selected ? Theme.onAccent : Color.white.opacity(0.85)) : .white }
+    static func icon(_ color: Color, selected: Bool) -> Color { Theme.isGraphite && !selected ? color : text(selected: selected) }
+    /// Empty part of a track.
+    static func lane(_ color: Color, _ opacity: Double) -> Color { Theme.isGraphite ? Color.white.opacity(0.03) : color.opacity(opacity) }
 }

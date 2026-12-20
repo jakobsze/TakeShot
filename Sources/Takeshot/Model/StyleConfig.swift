@@ -81,6 +81,10 @@ enum WindowFrameStyle: String, Codable, CaseIterable {
 
 enum AspectRatioOption: String, Codable, CaseIterable {
     case auto, r16x9, r9x16, r1x1, r4x3, r3x4, r4x5, r21x9
+    /// Exact pixel size from `StyleConfig.customWidth` × `customHeight`.
+    case custom
+    /// The fixed ratios, without Auto and Custom.
+    static var presets: [AspectRatioOption] { allCases.filter { $0 != .auto && $0 != .custom } }
     var label: String {
         switch self {
         case .auto: return "Auto"
@@ -91,11 +95,12 @@ enum AspectRatioOption: String, Codable, CaseIterable {
         case .r3x4: return "3:4"
         case .r4x5: return "4:5 Social"
         case .r21x9: return "21:9 Cinema"
+        case .custom: return "Custom size"
         }
     }
     /// Compact form for the toolbar: "Auto", "16:9", "9:16"…
     var shortLabel: String { label.components(separatedBy: " ").first ?? label }
-    /// nil means "use the recording's own aspect".
+    /// nil means "use the recording's own aspect" (Auto) or the custom size (Custom).
     var ratio: Double? {
         switch self {
         case .auto: return nil
@@ -106,6 +111,7 @@ enum AspectRatioOption: String, Codable, CaseIterable {
         case .r3x4: return 3.0 / 4
         case .r4x5: return 4.0 / 5
         case .r21x9: return 21.0 / 9
+        case .custom: return nil
         }
     }
 }
@@ -134,15 +140,20 @@ enum CursorStyle: String, Codable, CaseIterable {
     var usesColor: Bool { self == .dot || self == .highlight }
 }
 
-/// A device drawn around the recording.
+/// A device drawn around the recording. The menu offers only None and the user's own
+/// frames; laptop, display, phone and tablet stay so projects that use them keep working.
 enum DeviceFrame: String, Codable, CaseIterable {
-    case none, laptop, display, phone
+    case none, laptop, display, phone, tablet
+    /// A frame the user loaded (`StyleConfig.customFrameName`, `CustomFrameStore`).
+    case custom
     var label: String {
         switch self {
         case .none: return "None"
         case .laptop: return "Laptop"
         case .display: return "Desktop display"
         case .phone: return "Phone"
+        case .tablet: return "Tablet"
+        case .custom: return "My frame"
         }
     }
 }
@@ -211,9 +222,21 @@ struct StyleConfig: Codable, Equatable {
     var insetAlpha: Double = 1
     var windowFrame: WindowFrameStyle = .none
     var deviceFrame: DeviceFrame = .none
+    /// The loaded frame's name when `deviceFrame` is `.custom`.
+    var customFrameName: String = ""
     /// Body colour of the device frame.
     var deviceColorHex: String = "1C1C1E"
     var aspectRatio: AspectRatioOption = .auto
+    /// Output size in pixels when `aspectRatio` is `.custom`. The export is exactly this size
+    /// (odd numbers round up to even, which H.264/HEVC need); the Resolution choice doesn't apply.
+    var customWidth: Int = 1920
+    var customHeight: Int = 1080
+    static let customSizeRange = 16...7680
+
+    /// "1200 × 800" for Custom, otherwise the short ratio label ("16:9", "Auto").
+    var aspectShortLabel: String {
+        aspectRatio == .custom ? "\(customWidth) × \(customHeight)" : aspectRatio.shortLabel
+    }
     /// Normalized (0...1, top-left origin) crop of the recording.
     var cropX: Double = 0
     var cropY: Double = 0

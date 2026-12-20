@@ -94,7 +94,7 @@ struct AddToLibraryTile: View {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .strokeBorder(Color.secondary.opacity(0.6), style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
                 .frame(height: height)
-                .overlay(Image(systemName: "plus").font(.body.weight(.semibold)).foregroundStyle(.secondary))
+                .overlay(symbolImage("plus", size: 17).font(.body.weight(.semibold)).foregroundStyle(.secondary))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

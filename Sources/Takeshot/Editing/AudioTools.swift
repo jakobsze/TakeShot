@@ -199,8 +199,8 @@ enum Transcriber {
     }
 
     /// Returns caption segments in *source* (screen) time.
-    static func transcribe(project: Project, folder: URL) async throws -> [CaptionSegment] {
-        guard await authorize() else { throw TranscribeError.notAuthorized }
+    /// Uses Whisper when its model is downloaded, otherwise Apple's speech recognition.
+    static func transcribe(project: Project, folder: URL, progress: @escaping (Double) -> Void = { _ in }) async throws -> [CaptionSegment] {
         let sourceURL: URL
         let offset: Double
         if let mic = project.micSource {
@@ -212,6 +212,15 @@ enum Transcriber {
         } else {
             throw TranscribeError.noAudio
         }
+        if WhisperModel.isInstalled {
+            let samples = try await AudioTools.readMono(url: sourceURL, sampleRate: Double(WhisperTranscriber.sampleRate))
+            guard !samples.isEmpty else { throw TranscribeError.noAudio }
+            let result = try await Task.detached(priority: .userInitiated) {
+                try WhisperTranscriber.transcribe(samples: samples, language: WhisperTranscriber.language, progress: progress)
+            }.value
+            return group(result.words, separator: result.separator, offset: offset)
+        }
+        guard await authorize() else { throw TranscribeError.notAuthorized }
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
         defer { try? FileManager.default.removeItem(at: temp) }
         try await AudioTools.extractAudio(from: sourceURL, to: temp)
@@ -254,28 +263,26 @@ enum Transcriber {
             }
         }
 
-        // Group words into short caption lines.
+        let words = segments.map { CaptionWord(start: $0.timestamp, end: $0.timestamp + $0.duration, text: $0.substring) }
+        return group(words, separator: " ", offset: offset)
+    }
+
+    /// Groups words into short caption lines. `offset` turns audio time into source time.
+    private static func group(_ all: [CaptionWord], separator: String, offset: Double) -> [CaptionSegment] {
+        // Without spaces a "word" is a character or two.
+        let most = separator.isEmpty ? 16 : 8
         var captions: [CaptionSegment] = []
-        var words: [String] = []
-        var timed: [CaptionWord] = []
-        var start = 0.0
-        var end = 0.0
+        var line: [CaptionWord] = []
         func flush() {
-            guard !words.isEmpty else { return }
-            captions.append(CaptionSegment(start: start + offset, end: end + offset + 0.25, text: words.joined(separator: " "), words: timed))
-            words = []
-            timed = []
+            guard let first = line.first, let last = line.last else { return }
+            captions.append(CaptionSegment(start: first.start, end: last.end + 0.25, text: line.map(\.text).joined(separator: separator), words: line))
+            line = []
         }
-        for seg in segments {
-            if words.isEmpty { start = seg.timestamp }
-            else if seg.timestamp - end > 0.8 || words.count >= 8 || seg.timestamp + seg.duration - start > 3.5 {
-                flush()
-                start = seg.timestamp
-            }
-            words.append(seg.substring)
-            timed.append(CaptionWord(start: seg.timestamp + offset, end: seg.timestamp + seg.duration + offset, text: seg.substring))
-            end = seg.timestamp + seg.duration
-            if let last = seg.substring.last, ".?!".contains(last) { flush() }
+        for word in all {
+            if let first = line.first, let last = line.last,
+               word.start + offset - last.end > 0.8 || line.count >= most || word.end + offset - first.start > 3.5 { flush() }
+            line.append(CaptionWord(start: word.start + offset, end: word.end + offset, text: word.text))
+            if let end = word.text.last, ".?!。？！…".contains(end) { flush() }
         }
         flush()
         // Avoid overlap from the trailing padding.

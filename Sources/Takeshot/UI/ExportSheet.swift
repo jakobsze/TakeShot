@@ -29,7 +29,7 @@ struct ExportSheet: View {
             case .idle, .cancelled, .failed:
                 form
                 if case .failed(let message) = job.status {
-                    Label(message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Label(message, symbol: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                 }
                 HStack {
                     Spacer()
@@ -37,18 +37,18 @@ struct ExportSheet: View {
                     Menu {
                         ForEach(CloudService.allCases) { service in
                             Button { exportAndUpload(to: service) } label: {
-                                Label(service.isConfigured ? service.label : "\(service.label) (not set up)", systemImage: service.icon)
+                                Label(service.isConfigured ? service.label : "\(service.label) (not set up)", symbol: service.icon)
                             }
                             .disabled(!service.isConfigured)
                         }
                     } label: {
-                        Label("Upload", systemImage: "icloud.and.arrow.up")
+                        Label("Upload", symbol: "icloud.and.arrow.up")
                     }
                     .fixedSize()
                     .disabled(!CloudService.allCases.contains { $0.isConfigured })
                     .help("Renders the video to a temporary file, uploads it and copies the link. Nothing is saved on this Mac.")
                     Button("Export…") { chooseDestination() }
-                        .buttonStyle(.borderedProminent)
+                        .prominentButton()
                         .keyboardShortcut(.defaultAction)
                 }
             case .running:
@@ -63,7 +63,7 @@ struct ExportSheet: View {
                 }
             case .finished(let url):
                 let isTemporary = url == temporaryExport
-                Label(isTemporary ? "Rendered for upload" : "Exported \(url.lastPathComponent)", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                Label(isTemporary ? "Rendered for upload" : "Exported \(url.lastPathComponent)", symbol: "checkmark.circle.fill").foregroundStyle(.green)
                 Text(isTemporary ? "\(fileSize(url)) · temporary, removed when you close this" : fileSize(url)).font(.callout).foregroundStyle(.secondary)
                 uploadSection(url)
                 HStack {
@@ -84,6 +84,8 @@ struct ExportSheet: View {
         }
         .padding(22)
         .frame(width: 460)
+        .panelBackground()
+        .appStyle()
         .onChange(of: job.status) { status in
             // Upload button: send the rendered file straight to the service.
             if case .finished(let url) = status, let service = uploadAfterExport, case .idle = upload.status {
@@ -105,12 +107,12 @@ struct ExportSheet: View {
             Menu {
                 ForEach(CloudService.allCases) { service in
                     Button { upload.start(service, file: url, title: model.project.name) } label: {
-                        Label(service.isConfigured ? service.label : "\(service.label) (not set up)", systemImage: service.icon)
+                        Label(service.isConfigured ? service.label : "\(service.label) (not set up)", symbol: service.icon)
                     }
                     .disabled(!service.isConfigured)
                 }
             } label: {
-                Label("Upload and copy link", systemImage: "icloud.and.arrow.up")
+                Label("Upload and copy link", symbol: "icloud.and.arrow.up")
             }
             .fixedSize()
         case .signingIn:
@@ -126,7 +128,7 @@ struct ExportSheet: View {
             }
         case .finished(let link):
             VStack(alignment: .leading, spacing: 4) {
-                Label("Uploaded. Link copied to the clipboard.", systemImage: "link").foregroundStyle(.green)
+                Label("Uploaded. Link copied to the clipboard.", symbol: "link").foregroundStyle(.green)
                 HStack {
                     Link(link, destination: URL(string: link) ?? url).font(.callout).lineLimit(1).truncationMode(.middle)
                     Spacer()
@@ -141,7 +143,7 @@ struct ExportSheet: View {
                 }
             }
         case .failed(let message):
-            Label(message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Label(message, symbol: "exclamationmark.triangle.fill").foregroundStyle(.orange)
         }
     }
 
@@ -167,8 +169,15 @@ struct ExportSheet: View {
                 Picker("Codec", selection: binding(\.codec)) {
                     ForEach(ExportCodec.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
-                Picker("Resolution", selection: binding(\.resolution)) {
-                    ForEach(ExportResolution.allCases, id: \.self) { Text($0.label).tag($0) }
+                if model.project.style.aspectRatio == .custom {
+                    LabeledContent("Resolution") {
+                        Text("Custom size").foregroundStyle(.secondary)
+                    }
+                    .help("The video is exported at the custom size set in the toolbar's aspect ratio menu.")
+                } else {
+                    Picker("Resolution", selection: binding(\.resolution)) {
+                        ForEach(ExportResolution.allCases, id: \.self) { Text($0.label).tag($0) }
+                    }
                 }
                 Picker("Frame rate", selection: binding(\.fps)) {
                     ForEach([24, 30, 60], id: \.self) { Text("\($0) fps").tag($0) }
@@ -220,11 +229,12 @@ struct ExportSheet: View {
             }
         }
         .formStyle(.grouped)
+        .panelForm()
         .frame(minHeight: 260, idealHeight: 470)
     }
 
     private var outputSizeLabel: String {
-        var size = model.renderState.canvasSize(shortSide: CGFloat(settings.resolution.shortSide))
+        var size = model.renderState.exportCanvasSize(shortSide: CGFloat(settings.resolution.shortSide))
         if settings.format.isAnimatedImage, size.width > CGFloat(settings.gifMaxWidth) {
             let s = CGFloat(settings.gifMaxWidth) / size.width
             size = CGSize(width: size.width * s, height: size.height * s)

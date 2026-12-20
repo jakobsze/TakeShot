@@ -20,6 +20,8 @@ endif
 ## Sparkle (automatic updates) ships as a binary framework via SwiftPM; it
 ## has to be copied into the bundle and signed before the app itself.
 SPARKLE_FRAMEWORK := .build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework
+## whisper.cpp (captions), the same way.
+WHISPER_FRAMEWORK := .build/artifacts/takeshot/whisper/whisper.xcframework/macos-arm64_x86_64/whisper.framework
 
 .PHONY: all build app run install clean release
 
@@ -39,9 +41,14 @@ app: build
 	@cp Resources/AppIcon.icns "$(CONTENTS)/Resources/AppIcon.icns"
 	@cp Resources/Donation/*.png "$(CONTENTS)/Resources/"
 	@cp -R Resources/Wallpapers "$(CONTENTS)/Resources/"
+	@cp -R Resources/Devices "$(CONTENTS)/Resources/"
+	@cp -R Resources/Tabler "$(CONTENTS)/Resources/"
+	@cp Resources/Licenses/Tabler-LICENSE.txt "$(CONTENTS)/Resources/"
 	@cp .build/artifacts/sparkle/Sparkle/LICENSE "$(CONTENTS)/Resources/Sparkle-LICENSE.txt"
 	@mkdir -p "$(CONTENTS)/Frameworks"
-	@cp -R "$(SPARKLE_FRAMEWORK)" "$(CONTENTS)/Frameworks/"
+	@cp -R "$(SPARKLE_FRAMEWORK)" "$(WHISPER_FRAMEWORK)" "$(CONTENTS)/Frameworks/"
+	@cp Resources/Licenses/whisper-LICENSE.txt "$(CONTENTS)/Resources/"
+	@codesign --force --sign "$(SIGN_ID)" --options runtime --timestamp=none "$(CONTENTS)/Frameworks/whisper.framework"
 	@codesign --force --deep --sign "$(SIGN_ID)" --options runtime --timestamp=none "$(CONTENTS)/Frameworks/Sparkle.framework"
 	@codesign --force --sign "$(SIGN_ID)" \
 		--entitlements Resources/$(EXEC).entitlements \

@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 /// A single cursor/click/key sample, timestamped in seconds relative to the
 /// start of the recording session (see `Project.screenOffset` for how that
@@ -41,6 +42,19 @@ struct InputEvent: Codable {
 
 struct InputEventLog: Codable {
     var events: [InputEvent] = []
+    /// Window recordings only: where the recorded window was over time (session time,
+    /// global top-left points). The video follows the window, so pointer positions are
+    /// shifted by how far it moved; see `RecordingSession.windowCompensated`.
+    var windowFrames: [WindowFrameSample]?
+}
+
+struct WindowFrameSample: Codable {
+    let t: Double
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+    var origin: CGPoint { CGPoint(x: x, y: y) }
 }
 
 /// A cursor image captured from the system during recording.

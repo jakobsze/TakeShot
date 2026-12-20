@@ -160,7 +160,7 @@ struct PermissionRows: View {
     var body: some View {
         ForEach(Permission.allCases) { p in
             HStack(alignment: .center, spacing: 12) {
-                Image(systemName: p.symbol)
+                symbolImage(p.symbol, size: 20)
                     .font(.system(size: 17))
                     .frame(width: 28)
                     .foregroundStyle(.secondary)
@@ -178,7 +178,7 @@ struct PermissionRows: View {
                 }
                 Spacer(minLength: 8)
                 if model.isGranted(p) {
-                    Label("Allowed", systemImage: "checkmark.circle.fill")
+                    Label("Allowed", symbol: "checkmark.circle.fill")
                         .labelStyle(.iconOnly)
                         .font(.system(size: 18))
                         .foregroundStyle(.green)
@@ -223,7 +223,7 @@ struct PermissionsView: View {
             }
             if model.restartNeeded {
                 HStack(spacing: 10) {
-                    Image(systemName: "arrow.clockwise.circle").foregroundStyle(.orange)
+                    symbolImage("arrow.clockwise.circle").foregroundStyle(.orange)
                     Text("macOS applies Screen Recording and Input Monitoring after Takeshot restarts.")
                         .font(.callout)
                         .fixedSize(horizontal: false, vertical: true)
@@ -273,7 +273,7 @@ enum PermissionsWindow {
             close()
             onRecordAnyway?()
         }, onClose: { close() })
-        let hosting = NSHostingController(rootView: view)
+        let hosting = NSHostingController(rootView: view.panelBackground().appStyle())
         let w = NSWindow(contentViewController: hosting)
         w.title = "Permissions"
         w.styleMask = [.titled, .closable]

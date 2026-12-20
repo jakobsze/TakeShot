@@ -17,7 +17,7 @@ struct EditorView: View {
                 EditorContentView(model: model)
             } else if let error = loader.error {
                 VStack(spacing: 12) {
-                    Image(systemName: "exclamationmark.triangle")
+                    symbolImage("exclamationmark.triangle", size: 38)
                         .font(.system(size: 32))
                         .foregroundStyle(.orange)
                     Text("Couldn't load project").font(.headline)
@@ -90,6 +90,8 @@ private struct EditorContentView: View {
     @State private var nameDraft = ""
     @State private var presetNameDraft = ""
     @State private var showSavePreset = false
+    /// Dev hook: TAKESHOT_TEST_CUSTOM_SIZE=1 opens the Custom size dialog with the editor.
+    @State private var showCustomSize = ProcessInfo.processInfo.environment["TAKESHOT_TEST_CUSTOM_SIZE"] == "1"
     @State private var presetNames: [String] = PresetStore.names()
 
     var body: some View {
@@ -99,17 +101,16 @@ private struct EditorContentView: View {
         // and its form stayed laid out wider than what was visible.
         HStack(spacing: 0) {
                 VStack(spacing: 0) {
-                    PreviewArea(model: model)
-                        .padding(14)
-                        .frame(minHeight: 300)
+                    PreviewWithAddBar(model: model)
+                        .frame(minHeight: 200)
                     transport
                         .padding(.horizontal, 14)
                         .padding(.bottom, 6)
                     EditorTimeline(model: model)
-                        .frame(height: 254)
+                        .frame(height: 254 + EditorTimeline.annotationRowsHeight(model.project))
                 }
                 .frame(minWidth: 620, maxWidth: .infinity)
-                .background(Color(nsColor: .underPageBackgroundColor))
+                .background(Theme.canvas)
 
                 Divider()
 
@@ -120,12 +121,25 @@ private struct EditorContentView: View {
         .navigationTitle(model.project.name)
         .navigationSubtitle(formatTime(model.duration, tenths: false))
         .toolbar { editorToolbar }
+        .flatTitleBar()
         .sheet(isPresented: $showExport) {
             ExportSheet(model: model, job: exportJob, isPresented: $showExport)
+        }
+        .sheet(isPresented: $showCustomSize) {
+            CustomSizeSheet(model: model, isPresented: $showCustomSize)
         }
         .overlay(alignment: .top) { banner }
         .onChange(of: model.selection) { selection in
             if selection != nil { inspectorTab = .selection }
+            // Clicking an item on the timeline doesn't take the typing cursor from a number field
+            // that still had it, and a focused field swallows ⌫/⌦, Space and the arrows (see
+            // `EditorKeyMonitor`), so Delete seemed to do nothing. Leaving the field also applies
+            // what was typed in it.
+            DispatchQueue.main.async {
+                for window in NSApp.windows where window.isKeyWindow && window.firstResponder is NSText {
+                    window.makeFirstResponder(nil)
+                }
+            }
         }
         .onAppear {
             // macOS gives the first text field (a slider's value) the typing
@@ -181,6 +195,73 @@ private struct EditorContentView: View {
             model.runLiveRefreshSelfTest()
             model.runMultiSelectSelfTest()
             if let raw = ProcessInfo.processInfo.environment["TAKESHOT_EDITOR_TAB"], let t = InspectorTab(rawValue: raw) { inspectorTab = t }
+            // TAKESHOT_TEST_ADD_ANNOTATIONS=<seconds>: adds a text and an arrow there (the last one stays selected).
+            if let raw = ProcessInfo.processInfo.environment["TAKESHOT_TEST_ADD_ANNOTATIONS"], let t = Double(raw) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    model.seek(to: t); model.addArrow()
+                    model.seek(to: t); model.addText()
+                }
+            }
+            // TAKESHOT_TEST_ADD_MASK=<seconds>: adds a blur there and selects it.
+            if let raw = ProcessInfo.processInfo.environment["TAKESHOT_TEST_ADD_MASK"], let t = Double(raw) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { model.seek(to: t); model.addMask(kind: .blur) }
+            }
+            // TAKESHOT_TEST_WINDOW_DRAG="x,y,dx,dy;…" (points from the window's top-left, in-app events): clicks
+            // (no movement) or drags there one after the other, 4 s after opening.
+            if let spec = ProcessInfo.processInfo.environment["TAKESHOT_TEST_WINDOW_DRAG"] {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                    guard let window = NSApp.windows.filter({ $0.isVisible }).max(by: { $0.frame.width < $1.frame.width }) else { return }
+                    // The window may stay in the background, where views ignore the first click: accept it here.
+                    let yes: @convention(block) (AnyObject, NSEvent?) -> Bool = { _, _ in true }
+                    if let m = class_getInstanceMethod(NSView.self, #selector(NSView.acceptsFirstMouse(for:))) {
+                        var views: [NSView] = [window.contentView?.superview ?? window.contentView].compactMap { $0 }
+                        while let v = views.popLast() {
+                            class_replaceMethod(type(of: v), #selector(NSView.acceptsFirstMouse(for:)), imp_implementationWithBlock(yes), method_getTypeEncoding(m))
+                            views += v.subviews
+                        }
+                    }
+                    for step in spec.split(separator: ";") {
+                        let v = step.split(separator: ",").compactMap { Double($0) }
+                        guard v.count == 4 else { continue }
+                        let moves = v[2] == 0 && v[3] == 0 ? 0 : 20
+                        for i in 0...(moves + 1) {
+                            let f = moves == 0 ? 0 : min(1, Double(i) / Double(moves))
+                            let type: NSEvent.EventType = i == 0 ? .leftMouseDown : (i == moves + 1 ? .leftMouseUp : .leftMouseDragged)
+                            if let e = NSEvent.mouseEvent(with: type, location: NSPoint(x: v[0] + v[2] * f, y: window.frame.height - v[1] - v[3] * f), modifierFlags: [],
+                                                          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                                          context: nil, eventNumber: 0, clickCount: 1, pressure: 1) { window.sendEvent(e) }
+                            try? await Task.sleep(nanoseconds: 25_000_000)
+                        }
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        NSLog("DRAGTEST: \(step) padding=\(model.project.style.padding) selection=\(String(describing: model.selection)) playing=\(model.isPlaying) tab=\(inspectorTab) annotations=\(model.project.annotations.map { String(format: "%@ %.3f,%.3f tail %.3f,%.3f size %.2f", $0.kind.rawValue, $0.x, $0.y, $0.tailX, $0.tailY, $0.size) })")
+                    }
+                }
+            }
+            // TAKESHOT_TEST_SNAPSHOT=<folder>: the app draws its own windows to PNGs there, once per
+            // inspector tab, 5 s after opening (works with a locked screen). The preview's video stays empty.
+            if let path = ProcessInfo.processInfo.environment["TAKESHOT_TEST_SNAPSHOT"] {
+                Task { @MainActor in
+                    // TAKESHOT_TEST_WINDOW_SIZE=w,h: the editor window's size first.
+                    if let size = ProcessInfo.processInfo.environment["TAKESHOT_TEST_WINDOW_SIZE"]?.split(separator: ",").compactMap({ Double($0) }), size.count == 2,
+                       let window = NSApp.windows.filter({ $0.isVisible }).max(by: { $0.frame.width < $1.frame.width }) {
+                        window.setContentSize(NSSize(width: size[0], height: size[1]))
+                    }
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    for tab in InspectorTab.allCases {
+                        inspectorTab = tab
+                        try? await Task.sleep(nanoseconds: 700_000_000)
+                        for window in NSApp.windows where window.isVisible {
+                            guard let view = window.contentView?.superview ?? window.contentView,
+                                  let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
+                            view.cacheDisplay(in: view.bounds, to: rep)
+                            let file = "\(tab.rawValue)-\(Int(view.bounds.width)).png"
+                            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path).appendingPathComponent(file))
+                        }
+                    }
+                    NSLog("SNAPSHOT: done")
+                }
+            }
             // TAKESHOT_TEST_HOVER=<seconds>: hover-preview that time, as if the mouse were over the timeline there.
             if let raw = ProcessInfo.processInfo.environment["TAKESHOT_TEST_HOVER"], let t = Double(raw) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { model.previewHover(at: t) }
@@ -230,12 +311,12 @@ private struct EditorContentView: View {
             .padding(.top, 12)
         } else if let error = model.errorMessage {
             HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                symbolImage("exclamationmark.circle.fill").foregroundStyle(.orange)
                 Text(error).font(.callout).lineLimit(2)
                 Button {
                     model.errorMessage = nil
                 } label: {
-                    Image(systemName: "xmark")
+                    symbolImage("xmark")
                 }
                 .buttonStyle(.borderless)
             }
@@ -258,39 +339,52 @@ private struct EditorContentView: View {
                 nameDraft = model.project.name
                 editingName = true
             } label: {
-                Label("Rename", systemImage: "pencil")
+                Label("Rename", symbol: "pencil")
             }
-            .help("Rename project")
+            .toolbarButton()
+            .tip("Rename project")
         }
+        .flatItems()
         ToolbarItemGroup(placement: .primaryAction) {
-            ControlGroup {
-                Button { model.undo() } label: { Label("Undo", systemImage: "arrow.uturn.backward") }
+            toolbarPair {
+                Button { model.undo() } label: { Label("Undo", symbol: "arrow.uturn.backward") }
                     .disabled(!model.canUndo)
                     .keyboardShortcut("z", modifiers: .command)
-                    .help("Undo (⌘Z)")
-                Button { model.redo() } label: { Label("Redo", systemImage: "arrow.uturn.forward") }
+                    .tip("Undo (⌘Z)")
+                Button { model.redo() } label: { Label("Redo", symbol: "arrow.uturn.forward") }
                     .disabled(!model.canRedo)
                     .keyboardShortcut("z", modifiers: [.command, .shift])
-                    .help("Redo (⇧⌘Z)")
+                    .tip("Redo (⇧⌘Z)")
             }
+            .toolbarButton()
 
             // A menu with the current choice as its title: on newer macOS a
             // toolbar picker drew an empty field instead of "Auto".
             Menu {
                 Picker("Aspect Ratio", selection: styleBinding(model, \.aspectRatio)) {
-                    ForEach(AspectRatioOption.allCases, id: \.self) { Text($0.label).tag($0) }
+                    ForEach([AspectRatioOption.auto] + AspectRatioOption.presets, id: \.self) { Text($0.label).tag($0) }
                 }
                 .pickerStyle(.inline)
                 .labelsHidden()
+                Divider()
+                Button { showCustomSize = true } label: {
+                    let style = model.project.style
+                    if style.aspectRatio == .custom {
+                        Label("Custom size (\(style.customWidth) × \(style.customHeight))…", symbol: "checkmark")
+                    } else {
+                        Text("Custom size…")
+                    }
+                }
             } label: {
-                Label(model.project.style.aspectRatio.shortLabel, systemImage: "aspectratio")
+                Label(model.project.style.aspectShortLabel, symbol: "aspectratio")
                     .labelStyle(.titleAndIcon)
                     .monospacedDigit()
             }
             .labelStyle(.titleAndIcon)
             .fixedSize()
-            .help("Output aspect ratio")
-            .accessibilityLabel("Aspect ratio: \(model.project.style.aspectRatio.label)")
+            .toolbarButton()
+            .tip("Output aspect ratio")
+            .accessibilityLabel("Aspect ratio: \(model.project.style.aspectRatio == .custom ? model.project.style.aspectShortLabel : model.project.style.aspectRatio.label)")
 
             Menu {
                 if presetNames.isEmpty {
@@ -312,13 +406,13 @@ private struct EditorContentView: View {
                         Button {
                             AppSettings.shared.defaultPresetName = nil
                         } label: {
-                            if AppSettings.shared.defaultPresetName == nil { Label("Built-in defaults", systemImage: "checkmark") } else { Text("Built-in defaults") }
+                            if AppSettings.shared.defaultPresetName == nil { Label("Built-in defaults", symbol: "checkmark") } else { Text("Built-in defaults") }
                         }
                         ForEach(presetNames, id: \.self) { name in
                             Button {
                                 AppSettings.shared.defaultPresetName = name
                             } label: {
-                                if AppSettings.shared.defaultPresetName == name { Label(name, systemImage: "checkmark") } else { Text(name) }
+                                if AppSettings.shared.defaultPresetName == name { Label(name, symbol: "checkmark") } else { Text(name) }
                             }
                         }
                     }
@@ -341,9 +435,10 @@ private struct EditorContentView: View {
                     }
                 }
             } label: {
-                Label("Presets", systemImage: "square.stack.3d.up")
+                Label("Presets", symbol: "square.stack.3d.up")
             }
-            .help("Style presets")
+            .toolbarButton()
+            .tip("Style presets")
             .onAppear { presetNames = PresetStore.names() }
 
             Button {
@@ -354,73 +449,66 @@ private struct EditorContentView: View {
                 Text("Export")
                     .padding(.horizontal, 6)
             }
-            .buttonStyle(.borderedProminent)
+            .prominentButton()
             .controlSize(.regular)
             .keyboardShortcut("e", modifiers: .command)
-            .help("Export (⌘E)")
+            .tip("Export (⌘E)")
         }
+        .flatItems()
         // Last, so it sits at the far right of the toolbar. A native button like
         // Export, so it gets the same shape; only the colour and icon differ.
         ToolbarItem(placement: .primaryAction) {
             CoffeeToolbarButton()
         }
+        .flatItems()
+    }
+
+    /// Undo and redo: one segmented control, or two pills in graphite.
+    @ViewBuilder
+    private func toolbarPair<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        if Theme.isGraphite { HStack(spacing: 4) { content() } } else { ControlGroup { content() } }
     }
 
     private var transport: some View {
         HStack(spacing: 14) {
-            Button { model.step(frames: -1) } label: { Image(systemName: "backward.frame.fill") }
+            Button { model.step(frames: -1) } label: { symbolImage("backward.frame.fill") }
                 .buttonStyle(.borderless)
-                .help("Previous frame (←)")
+                .tip("Previous frame (←)")
             Button { model.togglePlay() } label: {
-                Image(systemName: model.isPlaying ? "pause.fill" : "play.fill").font(.system(size: 18))
+                symbolImage(model.isPlaying ? "pause.fill" : "play.fill", size: 22).font(.system(size: 18))
                     .frame(width: 22)
             }
             .buttonStyle(.borderless)
-            .help("Play / pause (Space)")
-            Button { model.step(frames: 1) } label: { Image(systemName: "forward.frame.fill") }
+            .tip("Play / pause (Space)")
+            Button { model.step(frames: 1) } label: { symbolImage("forward.frame.fill") }
                 .buttonStyle(.borderless)
-                .help("Next frame (→)")
+                .tip("Next frame (→)")
 
             Text("\(formatTime(model.playhead)) / \(formatTime(model.duration))")
                 .font(.system(.callout, design: .monospaced))
                 .foregroundStyle(.secondary)
 
-            Toggle(isOn: $model.loopPlayback) { Image(systemName: "repeat") }
-                .toggleStyle(.button)
-                .help("Loop playback")
+            Toggle(isOn: $model.loopPlayback) { symbolImage("repeat") }
+                .onOffButton()
+                .tip("Loop playback")
 
             PreviewQualityMenu(model: model)
 
             Spacer()
 
-            Button { model.splitAtPlayhead() } label: { Label("Split", systemImage: "scissors") }
+            Button { model.splitAtPlayhead() } label: { Label("Split", symbol: "scissors") }
                 .keyboardShortcut("b", modifiers: .command)
-                .help("Split at playhead (⌘B)")
-            Button { model.addZoom() } label: { Label("Zoom", systemImage: "plus.magnifyingglass") }
+                .tip("Split at playhead (⌘B)")
+            Button { model.addZoom() } label: { Label("Zoom", symbol: "plus.magnifyingglass") }
                 .keyboardShortcut("z", modifiers: [.option])
-                .help("Add zoom at playhead (⌥Z)")
-            Menu {
-                Button("Caption") { model.addCaption() }
-                Divider()
-                ForEach(MaskKind.allCases, id: \.self) { kind in
-                    Button(kind.label) { model.addMask(kind: kind) }
-                }
-                if model.project.hasCameraVideo {
-                    Divider()
-                    ForEach(LayoutKind.allCases, id: \.self) { kind in
-                        Button("Layout: \(kind.label)") { model.addLayout(kind: kind) }
-                    }
-                }
-            } label: {
-                Label("Add", systemImage: "plus.rectangle.on.rectangle")
-            }
-            .fixedSize()
-            .help("Add a caption, a mask or a camera layout at the playhead")
+                .tip("Add zoom at playhead (⌥Z)")
 
-            Button(role: .destructive) { deleteSelection() } label: { Image(systemName: "trash") }
+            Button(role: .destructive) { deleteSelection() } label: { symbolImage("trash") }
                 .disabled(model.multiSelection.isEmpty)
-                .help("Delete selected item (⌫)")
+                .tip("Delete selected item (⌫)")
         }
+        // Playback stays neutral; the accent is for what is selected or on.
+        .tint(Theme.isGraphite ? Color.white.opacity(0.9) : nil)
         .controlSize(.regular)
     }
 
@@ -444,17 +532,19 @@ private struct EditorContentView: View {
 
 /// The composited live preview: an AVPlayerLayer showing the player whose
 /// video composition runs our custom compositor.
-private struct PreviewArea: View {
+struct PreviewArea: View {
     @ObservedObject var model: EditorModel
 
     var body: some View {
         PlayerLayerView(player: model.player)
             .aspectRatio(model.previewCanvas.width / max(1, model.previewCanvas.height), contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: Theme.isGraphite ? 14 : 8, style: .continuous))
+            .shadow(color: .black.opacity(Theme.isGraphite ? 0 : 0.35), radius: 10, y: 4)
             .contentShape(Rectangle())
             .onTapGesture { model.togglePlay() }
+            // Over the tap above, so clicking an annotation selects it instead of playing.
+            .overlay(AnnotationOverlay(model: model))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -550,11 +640,103 @@ private struct PreviewQualityMenu: View {
             Divider()
             Text("Only changes the preview. Exports always use full quality.")
         } label: {
-            Label("Preview \(settings.previewQuality.shortLabel)", systemImage: "sparkles.tv")
+            Label("Preview \(settings.previewQuality.shortLabel)", symbol: "sparkles.tv", baked: .labelColor)
                 .labelStyle(.titleAndIcon)
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help("Preview quality: lower it if playback stutters. Exports are not affected.")
+        .tip("Preview quality: lower it if playback stutters. Exports are not affected.")
+    }
+}
+
+
+/// "Custom size…" from the toolbar's aspect ratio menu: the exact pixel size of the
+/// exported video. Applying it switches the project to the custom size (one undo step).
+struct CustomSizeSheet: View {
+    @ObservedObject var model: EditorModel
+    @Binding var isPresented: Bool
+    @State private var widthText = ""
+    @State private var heightText = ""
+    @FocusState private var focus: SizeField?
+    private enum SizeField { case width, height }
+
+    /// ↑/↓ (⇧ for 10) in a size field steps the typed number; OK applies it as before.
+    private func stepped(_ text: String, _ direction: Int, _ flags: NSEvent.ModifierFlags) -> String {
+        let n = (Int(text.filter(\.isNumber)) ?? 0) + direction * (flags.contains(.shift) ? 10 : 1)
+        return String(min(max(n, range.lowerBound), range.upperBound))
+    }
+
+    private static let quickPicks: [(String, Int, Int)] = [
+        ("1920 × 1080", 1920, 1080), ("1080 × 1920", 1080, 1920), ("1080 × 1080", 1080, 1080),
+        ("1080 × 1350", 1080, 1350), ("1280 × 720", 1280, 720), ("2560 × 1440", 2560, 1440),
+    ]
+
+    private var range: ClosedRange<Int> { StyleConfig.customSizeRange }
+    private var width: Int { Int(widthText.filter(\.isNumber)) ?? 0 }
+    private var height: Int { Int(heightText.filter(\.isNumber)) ?? 0 }
+    private var isValid: Bool { range.contains(width) && range.contains(height) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Custom size").font(.headline)
+            HStack(spacing: 8) {
+                Text("Width")
+                TextField("Width", text: $widthText)
+                    .textFieldStyle(.roundedBorder).frame(width: 80).multilineTextAlignment(.trailing)
+                    .focused($focus, equals: .width)
+                    .arrowKeySteps(active: focus == .width) { d, f in widthText = stepped(widthText, d, f) }
+                Button {
+                    swap(&widthText, &heightText)
+                } label: { symbolImage("arrow.left.arrow.right") }
+                .buttonStyle(.borderless)
+                .tip("Swap width and height")
+                Text("Height")
+                TextField("Height", text: $heightText)
+                    .textFieldStyle(.roundedBorder).frame(width: 80).multilineTextAlignment(.trailing)
+                    .focused($focus, equals: .height)
+                    .arrowKeySteps(active: focus == .height) { d, f in heightText = stepped(heightText, d, f) }
+                Text("px").foregroundStyle(.secondary)
+            }
+            Menu("Common sizes") {
+                ForEach(Self.quickPicks, id: \.0) { pick in
+                    Button(pick.0) { widthText = String(pick.1); heightText = String(pick.2) }
+                }
+            }
+            .fixedSize()
+            Text(isValid
+                 ? "The video is exported at exactly this size\((width % 2 == 1 || height % 2 == 1) ? ", odd numbers rounded up by 1 px" : "")."
+                 : "Width and height must be between \(String(range.lowerBound)) and \(String(range.upperBound)) px.")
+                .font(.caption)
+                .foregroundStyle(isValid ? Color.secondary : Color.orange)
+            HStack {
+                Spacer()
+                Button("Cancel") { isPresented = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("Apply") {
+                    model.updateStyle { s in
+                        s.customWidth = width
+                        s.customHeight = height
+                        s.aspectRatio = .custom
+                    }
+                    isPresented = false
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(!isValid)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+        .panelBackground()
+        .appStyle()
+        .onAppear {
+            let style = model.project.style
+            if style.aspectRatio == .custom {
+                widthText = String(style.customWidth); heightText = String(style.customHeight)
+            } else {
+                // Start from the size the video has now at 1080p.
+                let size = model.renderState.canvasSize(shortSide: 1080)
+                widthText = String(Int(size.width)); heightText = String(Int(size.height))
+            }
+        }
     }
 }

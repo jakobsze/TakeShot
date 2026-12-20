@@ -47,12 +47,14 @@ struct TranscriptView: View {
                 }
                 .disabled(selection.isEmpty)
                 Button("Done") { isPresented = false }
-                    .buttonStyle(.borderedProminent)
+                    .prominentButton()
                     .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
         .frame(width: 640, height: 520)
+        .panelBackground()
+        .appStyle()
     }
 
     private func wordToken(_ word: CaptionWord, index: Int, words: [CaptionWord]) -> some View {
@@ -65,7 +67,7 @@ struct TranscriptView: View {
             .padding(.horizontal, 3)
             .padding(.vertical, 1)
             .background(RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .fill(selected ? Color.accentColor.opacity(0.3) : .clear))
+                .fill(selected ? Theme.accent.opacity(0.3) : .clear))
             .contentShape(Rectangle())
             .onTapGesture {
                 if NSEvent.modifierFlags.contains(.shift), let anchor {

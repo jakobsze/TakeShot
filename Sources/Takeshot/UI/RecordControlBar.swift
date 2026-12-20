@@ -622,15 +622,38 @@ struct RecordControlBar: View {
         if let name = env["TAKESHOT_TEST_MIC_NAME"] { recorder.selectedMicrophoneID = recorder.microphones.first { $0.localizedName.contains(name) }?.uniqueID }
         recorder.systemAudioEnabled = env["TAKESHOT_TEST_SYSAUDIO"] == "1"
         let displayIndex = Int(env["TAKESHOT_TEST_DISPLAY"] ?? "0") ?? 0
-        let display = recorder.displays.indices.contains(displayIndex) ? recorder.displays[displayIndex] : recorder.displays.first
+        var display = recorder.displays.indices.contains(displayIndex) ? recorder.displays[displayIndex] : recorder.displays.first
         switch env["TAKESHOT_TEST_SOURCE"] ?? "display" {
+        case "pick":
+            // Real area picker: drag a rectangle on screen within 30 s.
+            recorder.selectedAreaRect = nil
+            recorder.pickArea()
+            for _ in 0..<120 where recorder.selectedAreaRect == nil { try? await Task.sleep(nanoseconds: 250_000_000) }
+            display = recorder.selectedAreaDisplay ?? display
+            NSLog("AUTOTEST: picked area \(recorder.selectedAreaRect.map { "\($0)" } ?? "nil") on \(recorder.selectedAreaDisplay.map { "\($0.displayID) \($0.frame)" } ?? "nil")")
         case "window":
             recorder.sourceMode = .window
-            recorder.selectedWindowID = recorder.windows.first?.windowID
+            // TAKESHOT_TEST_WINDOW_TITLE=<substring> picks a specific window.
+            if let title = env["TAKESHOT_TEST_WINDOW_TITLE"] {
+                recorder.loadWindows()
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                // Never fall back to another window: it could be private.
+                guard let w = recorder.windows.first(where: { ($0.title ?? "").contains(title) }) else {
+                    NSLog("AUTOTEST: no window titled \(title); stopping")
+                    NSApp.terminate(nil)
+                    return
+                }
+                recorder.selectedWindowID = w.windowID
+            } else {
+                recorder.selectedWindowID = recorder.windows.first?.windowID
+            }
         case "area":
             recorder.sourceMode = .area
             recorder.selectedAreaDisplay = display
-            recorder.selectedAreaRect = CGRect(x: 200, y: 150, width: 960, height: 600)
+            // TAKESHOT_TEST_AREA=x,y,w,h (display-local points) overrides the default test area.
+            let a = (env["TAKESHOT_TEST_AREA"] ?? "").split(separator: ",").compactMap { Double($0) }
+            recorder.selectedAreaRect = a.count == 4 ? CGRect(x: a[0], y: a[1], width: a[2], height: a[3])
+                                                     : CGRect(x: 200, y: 150, width: 960, height: 600)
         default:
             recorder.sourceMode = .display
             recorder.selectedDisplayID = display?.displayID
@@ -644,8 +667,8 @@ struct RecordControlBar: View {
         var origin = CGEvent(source: nil)?.location ?? .zero
         if let display {
             origin = CGPoint(x: display.frame.midX - 120, y: display.frame.midY - 40)
-            if recorder.sourceMode == .area { origin = CGPoint(x: display.frame.minX + 400, y: display.frame.minY + 300) }
-            if recorder.sourceMode == .window, let w = recorder.windows.first { origin = CGPoint(x: w.frame.midX - 120, y: w.frame.midY) }
+            if recorder.sourceMode == .area, let r = recorder.selectedAreaRect { origin = CGPoint(x: display.frame.minX + r.minX + 100, y: display.frame.minY + r.minY + 100) }
+            if recorder.sourceMode == .window, let w = recorder.windows.first(where: { $0.windowID == recorder.selectedWindowID }) ?? recorder.windows.first { origin = CGPoint(x: w.frame.midX - 120, y: w.frame.midY) }
         }
         for i in 0..<50 {
             let p = CGPoint(x: origin.x + CGFloat(i) * 5, y: origin.y + CGFloat(i % 10) * 4)
@@ -688,25 +711,25 @@ struct RecordControlBar: View {
             Button {
                 NSApp.terminate(nil)
             } label: {
-                Image(systemName: "xmark.circle.fill")
+                symbolImage("xmark.circle.fill", size: 21)
                     .symbolRenderingMode(.hierarchical)
                     .font(.title2)
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
             .disabled(recorder.isBusy)
-            .help(recorder.isBusy ? "Please wait…" : "Quit Takeshot")
+            .tip(recorder.isBusy ? "Please wait…" : "Quit Takeshot")
             .accessibilityLabel("Quit")
             .padding(along, 6)
 
             // Grip: drag here (or any empty part of the pill) to move it.
-            Image(systemName: "circle.grid.2x3.fill")
+            symbolImage("circle.grid.2x3.fill", size: 13)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .rotationEffect(vertical ? .degrees(90) : .zero)
                 .frame(width: vertical ? 24 : 16, height: vertical ? 16 : 24)
                 .contentShape(Rectangle())
-                .help("Drag to move, or to an edge or corner of the screen to dock")
+                .tip("Drag to move, or to an edge or corner of the screen to dock")
                 .padding(along, 6)
 
             Group {
@@ -771,7 +794,7 @@ struct RecordControlBar: View {
                                 AppDelegate.shared.dockBar(side: choice.side, spot: choice.spot)
                             } label: {
                                 if settings.pillDock?.side == choice.side && settings.pillDock?.spot == choice.spot {
-                                    Label(choice.title, systemImage: "checkmark")
+                                    Label(choice.title, symbol: "checkmark")
                                 } else {
                                     Text(choice.title)
                                 }
@@ -789,11 +812,11 @@ struct RecordControlBar: View {
                     Divider()
                     SupportButton()
                 } label: {
-                    Image(systemName: "gearshape")
+                    symbolImage("gearshape", size: 17, baked: .secondaryLabelColor)
                         .font(.body)
                         .foregroundStyle(.secondary)
                 }
-                .help("Recording options")
+                .tip("Recording options")
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
@@ -807,10 +830,7 @@ struct RecordControlBar: View {
                 recorder.toggleRecording()
             } label: {
                 ZStack {
-                    Image(systemName: recorder.isRecording ? "stop.circle.fill" : "record.circle.fill")
-                        .symbolRenderingMode(.palette)
-                        .foregroundStyle(Color(nsColor: .systemRed), Color.primary.opacity(0.14))
-                        .font(.system(size: 28))
+                    RecordGlyph(stop: recorder.isRecording, outer: Color.primary.opacity(0.14), inner: Theme.record)
                         .opacity(recorder.isBusy ? 0 : 1)
                     if recorder.isBusy {
                         ProgressView()
@@ -822,7 +842,7 @@ struct RecordControlBar: View {
             .buttonStyle(.plain)
             .accessibilityLabel(recorder.isRecording ? "Stop recording" : "Start recording")
             .disabled(recorder.isBusy || (!recorder.isRecording && !recorder.canStartRecording))
-            .help(recorder.isBusy ? "Please wait…" : (recorder.isRecording ? "Stop Recording" : "Start Recording"))
+            .tip(recorder.isBusy ? "Please wait…" : (recorder.isRecording ? "Stop Recording" : "Start Recording"))
         }
         .padding(.horizontal, vertical ? 8 : 12)
         .padding(.vertical, vertical ? 12 : 8)
@@ -844,12 +864,12 @@ struct RecordControlBar: View {
     }
 
     /// Selected sources get the standard accent-tinted highlight.
-    private func sourceLabel(_ title: String, systemImage: String, selected: Bool) -> some View {
-        Label(title, systemImage: systemImage)
+    private func sourceLabel(_ title: String, symbol: String, selected: Bool) -> some View {
+        Label(title, symbol: symbol, baked: .labelColor)
             .pillLabel(compact: compact)
             .lineLimit(1)
             .foregroundStyle(selected ? Color.primary : Color.secondary)
-            .help(title)
+            .tip(title)
     }
 
     /// The monitor's real name (e.g. "Built-in Retina Display", "DELL
@@ -896,7 +916,7 @@ struct RecordControlBar: View {
             return mode.rawValue
         }()
 
-        let stack = sourceLabel(title, systemImage: systemImage, selected: isSelected)
+        let stack = sourceLabel(title, symbol: systemImage, selected: isSelected)
 
         return Group {
             if mode == .display {
@@ -907,7 +927,7 @@ struct RecordControlBar: View {
                             recorder.selectedDisplayID = display.displayID
                         } label: {
                             if display.displayID == recorder.selectedDisplayID && recorder.sourceMode == .display {
-                                Label("\(displayLabel(display)) — \(display.width)×\(display.height)", systemImage: "checkmark")
+                                Label("\(displayLabel(display)) — \(display.width)×\(display.height)", symbol: "checkmark")
                             } else {
                                 Text("\(displayLabel(display)) — \(display.width)×\(display.height)")
                             }
@@ -929,7 +949,7 @@ struct RecordControlBar: View {
                             recorder.selectedWindowID = window.windowID
                         } label: {
                             if window.windowID == recorder.selectedWindowID && recorder.sourceMode == .window {
-                                Label(windowLabel(window), systemImage: "checkmark")
+                                Label(windowLabel(window), symbol: "checkmark")
                             } else {
                                 Text(windowLabel(window))
                             }
@@ -949,11 +969,11 @@ struct RecordControlBar: View {
         return Button {
             recorder.pickArea()
         } label: {
-            sourceLabel("Area", systemImage: "rectangle.dashed", selected: isSelected)
+            sourceLabel("Area", symbol: "rectangle.dashed", selected: isSelected)
         }
         .buttonStyle(.plain)
         .sourceHighlight(isSelected)
-        .help(isSelected ? "Selected area — click to reselect" : "Drag to select a region to record")
+        .tip(isSelected ? "Selected area — click to reselect" : "Drag to select a region to record")
     }
 
     @ViewBuilder
@@ -961,7 +981,7 @@ struct RecordControlBar: View {
         Menu {
             items()
         } label: {
-            Label(label, systemImage: systemImage)
+            Label(label, symbol: systemImage, baked: .labelColor)
                 .pillLabel(compact: compact)
                 .foregroundStyle(.primary)
                 .lineLimit(1)
@@ -970,7 +990,7 @@ struct RecordControlBar: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help(label)
+        .tip(label)
         .padding(along, compact ? 6 : 10)
     }
 }
@@ -990,7 +1010,7 @@ private extension View {
     func sourceHighlight(_ selected: Bool) -> some View {
         padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .background(Capsule(style: .continuous).fill(selected ? Color.accentColor.opacity(0.22) : .clear))
-            .overlay(Capsule(style: .continuous).strokeBorder(selected ? Color.accentColor.opacity(0.5) : .clear, lineWidth: 1))
+            .background(Capsule(style: .continuous).fill(selected ? Theme.accent.opacity(0.22) : .clear))
+            .overlay(Capsule(style: .continuous).strokeBorder(selected ? Theme.accent.opacity(0.5) : .clear, lineWidth: 1))
     }
 }

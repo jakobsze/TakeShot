@@ -9,6 +9,31 @@ import CoreImage
 @MainActor
 enum DebugHooks {
     static func runIfRequested() -> Bool {
+        // TAKESHOT_TEST_ICONS=<png>: every Tabler icon in the map, 48 pt, white on dark, in one sheet;
+        // logs ICONTEST: lines (any icon that fails to load) and quits.
+        if let out = ProcessInfo.processInfo.environment["TAKESHOT_TEST_ICONS"] {
+            let names = TablerIcons.mappedSymbols
+            let cols = 10, cell: CGFloat = 64, rows = (names.count + cols - 1) / cols
+            let sheet = NSImage(size: NSSize(width: CGFloat(cols) * cell, height: CGFloat(rows) * cell))
+            var failed: [String] = []
+            sheet.lockFocus()
+            NSColor(white: 0.1, alpha: 1).setFill(); NSRect(origin: .zero, size: sheet.size).fill()
+            for (i, name) in names.enumerated() {
+                guard let icon = TablerIcons.image(for: name, size: 48) else { failed.append(name); continue }
+                let r = NSRect(x: CGFloat(i % cols) * cell + 8, y: sheet.size.height - CGFloat(i / cols + 1) * cell + 8, width: 48, height: 48)
+                let white = NSImage(size: icon.size, flipped: false) { rect in
+                    icon.draw(in: rect); NSColor.white.set(); rect.fill(using: .sourceAtop); return true
+                }
+                white.draw(in: r)
+            }
+            sheet.unlockFocus()
+            if let tiff = sheet.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+                try? png.write(to: URL(fileURLWithPath: out))
+            }
+            NSLog("ICONTEST: \(names.count) icons, failed: \(failed)")
+            NSLog("ICONTEST: order \(names.joined(separator: ","))")
+            exit(failed.isEmpty ? 0 : 2)
+        }
         // TAKESHOT_TEST_KEYSTROKES=1: type "Website redesign" with a typo fixed by ⌫, log the
         // typed-text label and the badges, and quit.
         if ProcessInfo.processInfo.environment["TAKESHOT_TEST_KEYSTROKES"] == "1" {
@@ -138,10 +163,15 @@ enum DebugHooks {
         }
         // TAKESHOT_TEST_TRANSCRIBE=<project folder>: transcribe its audio, log the captions and quit.
         if let path = ProcessInfo.processInfo.environment["TAKESHOT_TEST_TRANSCRIBE"] {
+            // TAKESHOT_TEST_TRANSCRIBE_QUIT=<seconds>: quit the app meanwhile.
+            if let s = ProcessInfo.processInfo.environment["TAKESHOT_TEST_TRANSCRIBE_QUIT"].flatMap(Double.init) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + s) { NSLog("TRANSCRIBETEST: quitting, running \(WhisperTranscriber.isRunning)"); NSApp.terminate(nil) }
+            }
             Task {
                 do {
                     let folder = URL(fileURLWithPath: path)
                     let captions = try await Transcriber.transcribe(project: try Project.load(from: folder), folder: folder)
+                    if let out = ProcessInfo.processInfo.environment["TAKESHOT_TEST_TRANSCRIBE_JSON"] { try JSONEncoder().encode(captions).write(to: URL(fileURLWithPath: out)) }
                     for c in captions { NSLog("TRANSCRIBETEST: %.2f-%.2f %@", c.start, c.end, c.text) }
                     NSLog("TRANSCRIBETEST: done, \(captions.count) captions, \(captions.reduce(0) { $0 + ($1.words?.count ?? 0) }) words")
                     exit(0)
@@ -151,6 +181,39 @@ enum DebugHooks {
                 }
             }
             return true
+        }
+        // TAKESHOT_TEST_MODEL_DOWNLOAD=1|cancel: download the speech model as the Captions tab does (or stop
+        // halfway), log and quit. TAKESHOT_TEST_MODELS_FOLDER=<folder> keeps it out of the user's own files,
+        // TAKESHOT_TEST_MODELS_URL=<address> takes it from a local server.
+        if let mode = ProcessInfo.processInfo.environment["TAKESHOT_TEST_MODEL_DOWNLOAD"] {
+            Task { @MainActor in
+                let whisper = WhisperModel.shared
+                whisper.download()
+                var steps = Set<Int>()
+                while let p = whisper.progress {
+                    steps.insert(Int(p * 100))
+                    if mode == "cancel", p > 0.2, p < 1, steps.count > 2 { whisper.cancel() }
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                }
+                let files = (try? FileManager.default.contentsOfDirectory(atPath: WhisperModel.folder.path)) ?? []
+                NSLog("MODELTEST: installed \(whisper.installed) error \(whisper.error ?? "none") progress steps \(steps.count) files \(files.sorted())")
+                exit(0)
+            }
+            return true
+        }
+        // TAKESHOT_TEST_ADD_FRAME=<png>: load a device frame as the editor does, log its name and quit.
+        // TAKESHOT_TEST_FRAMES_FOLDER=<folder> keeps it out of the user's own frames.
+        if let path = ProcessInfo.processInfo.environment["TAKESHOT_TEST_ADD_FRAME"] {
+            do {
+                let start = CACurrentMediaTime()
+                let name = try CustomFrameStore.add(URL(fileURLWithPath: path))
+                let f = CustomFrameStore.frame(name)
+                NSLog("FRAMETEST: added \(name) bounds \(f?.bounds ?? .null) screen \(f?.screen ?? .null) in \(Int((CACurrentMediaTime() - start) * 1000)) ms")
+                exit(0)
+            } catch {
+                NSLog("FRAMETEST: refused: \(error.localizedDescription)")
+                exit(1)
+            }
         }
         // TAKESHOT_TEST_MERGE="<take>|<take>…" TAKESHOT_TEST_MERGE_OUT=<new folder>: combine takes and quit.
         if let list = ProcessInfo.processInfo.environment["TAKESHOT_TEST_MERGE"],

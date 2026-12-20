@@ -171,6 +171,7 @@ enum TakeMerger {
         project.layouts = []
         project.captions = []
         project.cursorSizes = []
+        project.annotations = []
         for (i, take) in takes.enumerated() {
             let s = starts[i]
             let p = take.project
@@ -179,6 +180,17 @@ enum TakeMerger {
             project.masks += p.masks.map { var m = $0; m.id = UUID(); m.start += s; m.end += s; return m }
             project.layouts += p.layouts.map { var l = $0; l.id = UUID(); l.start += s; l.end += s; return l }
             project.cursorSizes += p.cursorSizes.map { var c = $0; c.id = UUID(); c.start += s; c.end += s; return c }
+            for var a in p.annotations {
+                a.id = UUID(); a.start += s; a.end += s
+                if let file = a.imageFile {
+                    let folder = destination.appendingPathComponent(Annotation.imageFolder, isDirectory: true)
+                    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    a.imageFile = "\(i)-\(file)"
+                    try? FileManager.default.copyItem(at: take.folder.appendingPathComponent(Annotation.imageFolder).appendingPathComponent(file),
+                                                      to: folder.appendingPathComponent("\(i)-\(file)"))
+                }
+                project.annotations.append(a)
+            }
             project.captions += p.captions.map { c in
                 var c = c
                 c.id = UUID(); c.start += s; c.end += s

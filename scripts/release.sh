@@ -69,8 +69,15 @@ cp $PLIST "$BUNDLE/Contents/Info.plist"
 cp Resources/AppIcon.icns "$BUNDLE/Contents/Resources/"
 cp Resources/Donation/*.png "$BUNDLE/Contents/Resources/"
 cp -R Resources/Wallpapers "$BUNDLE/Contents/Resources/"
+cp -R Resources/Devices "$BUNDLE/Contents/Resources/"
+cp -R Resources/Tabler "$BUNDLE/Contents/Resources/"
+cp Resources/Licenses/Tabler-LICENSE.txt "$BUNDLE/Contents/Resources/"   # MIT notice must ship with the app
 cp "$SPARKLE/LICENSE" "$BUNDLE/Contents/Resources/Sparkle-LICENSE.txt"   # MIT notice must ship with the app
 cp -R "$SPARKLE/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework" "$BUNDLE/Contents/Frameworks/"
+cp -R .build/artifacts/takeshot/whisper/whisper.xcframework/macos-arm64_x86_64/whisper.framework "$BUNDLE/Contents/Frameworks/"
+cp Resources/Licenses/whisper-LICENSE.txt "$BUNDLE/Contents/Resources/"   # MIT notice must ship with the app
+codesign --force --sign "$SIGN_ID" --options runtime --timestamp "$BUNDLE/Contents/Frameworks/whisper.framework" 2>/dev/null \
+  || codesign --force --sign "$SIGN_ID" --options runtime --timestamp=none "$BUNDLE/Contents/Frameworks/whisper.framework"
 codesign --force --deep --sign "$SIGN_ID" --options runtime --timestamp "$BUNDLE/Contents/Frameworks/Sparkle.framework" 2>/dev/null \
   || codesign --force --deep --sign "$SIGN_ID" --options runtime --timestamp=none "$BUNDLE/Contents/Frameworks/Sparkle.framework"
 codesign --force --sign "$SIGN_ID" --entitlements Resources/$APP.entitlements --options runtime --timestamp "$BUNDLE" 2>/dev/null \

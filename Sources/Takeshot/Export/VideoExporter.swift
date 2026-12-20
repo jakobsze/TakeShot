@@ -107,7 +107,7 @@ enum VideoExporter {
         // Transparency: animated PNG keeps alpha; video needs HEVC or ProRes 4444.
         let transparent = settings.transparentBackground && settings.format != .gif
         let box = RenderStateBox(state, highQuality: true, transparent: transparent)
-        var canvas = state.canvasSize(shortSide: CGFloat(settings.resolution.shortSide))
+        var canvas = state.exportCanvasSize(shortSide: CGFloat(settings.resolution.shortSide))
         if isImage, canvas.width > CGFloat(settings.gifMaxWidth) {
             let s = CGFloat(settings.gifMaxWidth) / canvas.width
             canvas = CGSize(width: CGFloat(Int(canvas.width * s / 2) * 2), height: CGFloat(Int(canvas.height * s / 2) * 2))

@@ -60,7 +60,7 @@ struct SupportButton: View {
         Button {
             Support.openDonatePage()
         } label: {
-            Label("Buy Me a Coffee…", systemImage: "cup.and.saucer")
+            Label("Buy Me a Coffee…", symbol: "cup.and.saucer")
         }
         .help("Support Takeshot's development")
     }
@@ -112,14 +112,24 @@ struct CoffeeToolbarButton: View {
                 Text("Buy me a coffee")
                     .fixedSize()
             }
-            .foregroundStyle(.black)
+            .foregroundStyle(Theme.isGraphite ? Color.white.opacity(0.88) : .black)
             .padding(.horizontal, 2)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(Color(red: 1, green: 0xDD / 255.0, blue: 0))
+        .modifier(CoffeeToolbarStyle())
         .controlSize(.regular)
         .help("Opens buymeacoffee.com in your browser")
         .accessibilityLabel("Buy me a coffee")
+    }
+}
+
+/// Yellow, or in graphite the same quiet pill as its neighbours (the cup keeps it recognisable).
+private struct CoffeeToolbarStyle: ViewModifier {
+    func body(content: Content) -> some View {
+        if Theme.isGraphite {
+            content.buttonStyle(GraphiteButtonStyle())
+        } else {
+            content.buttonStyle(.borderedProminent).tint(Color(red: 1, green: 0xDD / 255.0, blue: 0))
+        }
     }
 }
 
@@ -228,7 +238,7 @@ struct SupportBanner: View {
                 }
                 Text("Takeshot is free. If it saves you time, you can support its development.")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.black)
+                    .foregroundStyle(Theme.isGraphite ? Color.white.opacity(0.88) : .black)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
@@ -237,7 +247,8 @@ struct SupportBanner: View {
                 OrangeCoffeeButton()
                 Button(action: onClose) {
                     if let close = DonationArt.close {
-                        Image(nsImage: close).resizable().frame(width: 24, height: 24)
+                        Image(nsImage: close).resizable().renderingMode(Theme.isGraphite ? .template : .original)
+                            .frame(width: 24, height: 24).foregroundStyle(.white)
                     }
                 }
                 .buttonStyle(.plain)
@@ -249,7 +260,9 @@ struct SupportBanner: View {
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, minHeight: 48)
         .background {
-            if let bg = DonationArt.bannerBackground {
+            if Theme.isGraphite {
+                Theme.raised
+            } else if let bg = DonationArt.bannerBackground {
                 Image(nsImage: bg).resizable().scaledToFill()
             }
         }

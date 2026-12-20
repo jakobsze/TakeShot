@@ -1,8 +1,8 @@
 import SwiftUI
 
 /// Multi-track timeline in *output* time: ruler, clips (with waveform, trim
-/// handles and speed badges), zoom ranges, and overlays (masks, layouts,
-/// captions). Click empty zoom track to add a zoom; drag blocks to move;
+/// handles and speed badges), zoom ranges, and overlays (annotations,
+/// masks, layouts, captions). Click empty zoom track to add a zoom; drag blocks to move;
 /// drag block edges to resize. Shift- or ⌘-click adds to the selection,
 /// dragging across empty space rubber-band selects, and dragging one of
 /// several selected blocks moves them together. Hovering previews the frame
@@ -10,7 +10,8 @@ import SwiftUI
 struct EditorTimeline: View {
     @ObservedObject var model: EditorModel
     /// 1 = whole edit fits the visible width.
-    @State private var zoomLevel: Double = 1
+    // Dev hook: TAKESHOT_TEST_TIMELINE_ZOOM=<1…30> opens the timeline zoomed in.
+    @State private var zoomLevel: Double = ProcessInfo.processInfo.environment["TAKESHOT_TEST_TIMELINE_ZOOM"].flatMap(Double.init).map { min(max($0, 1), 30) } ?? 1
     @State private var visibleWidth: CGFloat = 800
     @State private var dragOrigin: (start: Double, end: Double)?
     /// Drag-start positions of every selected range item, for group moves.
@@ -54,16 +55,22 @@ struct EditorTimeline: View {
     private let overlayHeight: CGFloat = 28
     private let captionHeight: CGFloat = 22
     private let gutter: CGFloat = 12
+    private static let annotationHeight: CGFloat = 24
+
+    /// Extra height for annotations: a row for each one shown at the same time (up to five).
+    static func annotationRowsHeight(_ project: Project) -> CGFloat {
+        CGFloat(Annotation.lanes(project.annotations).count) * (annotationHeight + 4)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
                 Text("Timeline").inspectorHeader()
                 Spacer()
-                Image(systemName: "minus.magnifyingglass").foregroundStyle(.secondary)
+                symbolImage("minus.magnifyingglass").foregroundStyle(.secondary).tip("Zoom the timeline out")
                 Slider(value: $zoomLevel, in: 1...30).frame(width: 140)
-                Image(systemName: "plus.magnifyingglass").foregroundStyle(.secondary)
-                Button("Fit") { zoomLevel = 1 }.controlSize(.small)
+                symbolImage("plus.magnifyingglass").foregroundStyle(.secondary).tip("Zoom the timeline in")
+                Button("Fit") { zoomLevel = 1 }.controlSize(.small).tip("Show the whole video")
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 4)
@@ -77,6 +84,7 @@ struct EditorTimeline: View {
                                 ruler(width: width)
                                 clipsTrack.frame(height: clipHeight)
                                 zoomTrack(width: width).frame(height: zoomHeight)
+                                if !model.project.annotations.isEmpty { annotationTrack }
                                 overlayTrack.frame(height: overlayHeight)
                                 if model.project.hasCameraVideo || !model.project.layouts.isEmpty {
                                     layoutTrack.frame(height: overlayHeight)
@@ -85,8 +93,8 @@ struct EditorTimeline: View {
                             }
                             if let marquee {
                                 Rectangle()
-                                    .fill(Color.accentColor.opacity(0.15))
-                                    .overlay(Rectangle().strokeBorder(Color.accentColor, lineWidth: 1))
+                                    .fill(Theme.accent.opacity(0.15))
+                                    .overlay(Rectangle().strokeBorder(Theme.accent, lineWidth: 1))
                                     .frame(width: marquee.width, height: marquee.height)
                                     .offset(x: marquee.minX, y: marquee.minY)
                                     .allowsHitTesting(false)
@@ -120,13 +128,14 @@ struct EditorTimeline: View {
                             }
                             .onEnded { _ in marquee = nil })
                         .padding(.vertical, 2)
+                        .background(FullSizeScroller())
                     }
                 }
                 .onAppear { visibleWidth = geo.size.width }
                 .onChange(of: geo.size.width) { visibleWidth = $0 }
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor).opacity(0.6))
+        .background(Theme.timeline)
     }
 
     private var pixelsPerSecond: Double {
@@ -152,6 +161,13 @@ struct EditorTimeline: View {
         }
         for z in model.project.zoomRanges { result.append((.zoom(z.id), span(z.start, z.end, zoomHeight))) }
         y += zoomHeight + spacing
+        let lanes = Annotation.lanes(model.project.annotations)
+        for a in model.project.annotations {
+            var f = span(a.start, a.end, Self.annotationHeight)
+            f.origin.y += CGFloat(lanes.lane[a.id] ?? 0) * (Self.annotationHeight + spacing)
+            result.append((.annotation(a.id), f))
+        }
+        y += CGFloat(lanes.count) * (Self.annotationHeight + spacing)
         for m in model.project.masks { result.append((.mask(m.id), span(m.start, m.end, overlayHeight))) }
         y += overlayHeight + spacing
         if model.project.hasCameraVideo || !model.project.layouts.isEmpty {
@@ -204,7 +220,7 @@ struct EditorTimeline: View {
                 Rectangle().fill(TrackColor.playhead.opacity(0.4)).frame(width: 1)
                 Text(formatTime(t, tenths: true))
                     .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(TrackColor.onPlayhead)
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)
                     .background(Capsule(style: .continuous).fill(TrackColor.playhead.opacity(0.85)))
@@ -254,7 +270,7 @@ struct EditorTimeline: View {
         let speedColor: Color = clip.speed > 1.01 ? TrackColor.clipFast : (clip.speed < 0.99 ? TrackColor.clipSlow : TrackColor.clip)
         return ZStack(alignment: .topLeading) {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(speedColor.opacity(0.22))
+                .fill(speedColor.opacity(Theme.isGraphite ? 0.12 : 0.22))
             Canvas { ctx, size in
                 let mid = size.height / 2 + 6
                 var px: CGFloat = 0
@@ -267,18 +283,18 @@ struct EditorTimeline: View {
                 }
             }
             HStack(spacing: 4) {
-                Image(systemName: "film").font(.system(size: 9))
+                symbolImage("film", size: 11).font(.system(size: 9))
                 if abs(clip.speed - 1) > 0.01 {
                     Text(String(format: "%.2gx", clip.speed)).font(.system(size: 10, weight: .bold))
                 }
-                if clip.hideCursor { Image(systemName: "cursorarrow.slash").font(.system(size: 9)) }
+                if clip.hideCursor { symbolImage("cursorarrow.slash", size: 11).font(.system(size: 9)) }
                 Text(formatTime(clip.outputDuration)).font(.system(size: 9, design: .monospaced))
             }
             .foregroundStyle(.primary.opacity(0.8))
             .padding(.horizontal, 7).padding(.top, 4)
             .lineLimit(1)
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(selected ? Color.white : speedColor.opacity(0.7), lineWidth: selected ? 2 : 1)
+                .strokeBorder(selected ? (Theme.isGraphite ? Theme.accent : Color.white) : speedColor.opacity(Theme.isGraphite ? 0.2 : 0.7), lineWidth: selected ? 2 : 1)
             edgeHandle(alignment: .leading) { dx in
                 let origin = dragOrigin ?? (clip.sourceStart, clip.sourceEnd)
                 dragOrigin = origin
@@ -313,7 +329,7 @@ struct EditorTimeline: View {
         Rectangle()
             .fill(Color.white.opacity(0.001))
             .frame(width: 8)
-            .overlay(Capsule(style: .continuous).fill(Color.white.opacity(0.7)).frame(width: 3, height: 18))
+            .overlay(Capsule(style: .continuous).fill(Theme.isGraphite ? Color.gray : Color.white.opacity(0.7)).frame(width: Theme.isGraphite ? 2 : 3, height: Theme.isGraphite ? 12 : 18))
             .frame(maxHeight: .infinity)
             .onHover { inside in
                 if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
@@ -330,7 +346,7 @@ struct EditorTimeline: View {
     private func zoomTrack(width: CGFloat) -> some View {
         ZStack(alignment: .topLeading) {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(TrackColor.zoom.opacity(0.06))
+                .fill(TrackColor.lane(TrackColor.zoom, 0.06))
                 .frame(width: width - gutter * 2 + 2)
                 .offset(x: gutter)
                 .contentShape(Rectangle())
@@ -351,6 +367,7 @@ struct EditorTimeline: View {
                     item: .zoom(range.id),
                     label: "\(String(format: "%.1fx", range.scale)) \(range.mode == .auto ? "Auto" : "Manual")\(range.instant ? " · Instant" : "")",
                     icon: "plus.magnifyingglass",
+                    overhang: true,
                     update: { s, e in model.updateZoom(range.id, coalesce: "drag") { $0.start = s; $0.end = e } }
                 )
             }
@@ -359,9 +376,23 @@ struct EditorTimeline: View {
 
     // MARK: - Overlays
 
+    private var annotationTrack: some View {
+        let lanes = Annotation.lanes(model.project.annotations)
+        return ZStack(alignment: .topLeading) {
+            Color.clear.allowsHitTesting(false)
+            ForEach(model.project.annotations) { a in
+                rangeBlock(start: a.start, end: a.end, height: Self.annotationHeight, color: TrackColor.annotation,
+                           item: .annotation(a.id), label: a.label, icon: a.kind.icon,
+                           update: { s, e in model.updateAnnotation(a.id, coalesce: "drag") { $0.start = s; $0.end = e } })
+                    .offset(y: CGFloat(lanes.lane[a.id] ?? 0) * (Self.annotationHeight + 4))
+            }
+        }
+        .frame(height: CGFloat(lanes.count) * (Self.annotationHeight + 4) - 4)
+    }
+
     private var overlayTrack: some View {
         ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: 6, style: .continuous).fill(TrackColor.mask.opacity(0.05))
+            RoundedRectangle(cornerRadius: 6, style: .continuous).fill(TrackColor.lane(TrackColor.mask, 0.05))
                 .offset(x: gutter)
                 .allowsHitTesting(false)
             ForEach(model.project.masks) { mask in
@@ -374,7 +405,7 @@ struct EditorTimeline: View {
 
     private var layoutTrack: some View {
         ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: 6, style: .continuous).fill(TrackColor.layout.opacity(0.05))
+            RoundedRectangle(cornerRadius: 6, style: .continuous).fill(TrackColor.lane(TrackColor.layout, 0.05))
                 .offset(x: gutter)
                 .allowsHitTesting(false)
             ForEach(model.project.layouts) { layout in
@@ -396,32 +427,47 @@ struct EditorTimeline: View {
     }
 
     /// A draggable/resizable block for a source-time range.
+    /// `overhang`: the block may reach up to `ZoomRange.maxOverhang` seconds before the video
+    /// starts or after it ends (zooms). Only the part inside the video is drawn; the label says
+    /// how far it reaches outside ("◀ 0.8s", "1.2s ▶").
     private func rangeBlock(start modelStart: Double, end modelEnd: Double, height: CGFloat, color: Color, item: EditorSelection, label: String, icon: String,
+                           overhang: Bool = false,
                            update: @escaping (Double, Double) -> Void) -> some View {
         let selected = model.isSelected(item)
         // While dragging, draw at the live position (the project is updated on release).
         let (start, end) = liveRanges[item] ?? (modelStart, modelEnd)
-        let x0 = outX(source: start), x1 = outX(source: end)
-        let w = max(10, x1 - x0)
         let map = displayMap
+        let extra = overhang ? ZoomRange.maxOverhang : 0
+        func out(_ s: Double) -> Double { overhang ? map.outputTimeExtended(atSource: s) : map.outputTimeClamped(atSource: s) }
+        let lead = max(0, -out(start)), tail = max(0, out(end) - map.outputDuration)
+        let x0 = x(max(0, out(start))), x1 = x(min(map.outputDuration, out(end)))
+        let w = max(10, x1 - x0)
         func shifted(_ s: Double, by dx: CGFloat) -> Double {
-            let out = map.outputTimeClamped(atSource: s) + Double(dx) / pixelsPerSecond
-            return map.sourceTime(atOutput: max(0, min(map.outputDuration, out)))
+            let o = max(-extra, min(map.outputDuration + extra, out(s) + Double(dx) / pixelsPerSecond))
+            return overhang ? map.sourceTimeExtended(atOutput: o) : map.sourceTime(atOutput: o)
         }
+        let lowest = overhang ? map.sourceTimeExtended(atOutput: -extra) : 0
+        let highest = overhang ? map.sourceTimeExtended(atOutput: map.outputDuration + extra) : model.project.duration
         return ZStack(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 6, style: .continuous).fill(color.opacity(selected ? 0.75 : 0.45))
-            RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(selected ? Color.white : color, lineWidth: selected ? 2 : 1)
+            UnevenRoundedRectangle(cornerRadii: .init(topLeading: lead > 0 ? 0 : 6, bottomLeading: lead > 0 ? 0 : 6,
+                                                      bottomTrailing: tail > 0 ? 0 : 6, topTrailing: tail > 0 ? 0 : 6), style: .continuous)
+                .fill(TrackColor.fill(color, selected: selected))
+            UnevenRoundedRectangle(cornerRadii: .init(topLeading: lead > 0 ? 0 : 6, bottomLeading: lead > 0 ? 0 : 6,
+                                                      bottomTrailing: tail > 0 ? 0 : 6, topTrailing: tail > 0 ? 0 : 6), style: .continuous)
+                .strokeBorder(TrackColor.border(color, selected: selected), style: StrokeStyle(lineWidth: selected ? 2 : 1))
             HStack(spacing: 4) {
-                Image(systemName: icon).font(.system(size: 9))
+                if lead > 0.05 { Text("◀ \(String(format: "%.1fs", lead))").font(.system(size: 9, weight: .semibold)).help("Starts \(String(format: "%.1f", lead)) s before the video") }
+                symbolImage(icon, size: 11).font(.system(size: 9)).foregroundStyle(TrackColor.icon(color, selected: selected))
                 Text(label).font(.system(size: 10, weight: .medium)).lineLimit(1)
+                if tail > 0.05 { Text("\(String(format: "%.1fs", tail)) ▶").font(.system(size: 9, weight: .semibold)).help("Ends \(String(format: "%.1f", tail)) s after the video") }
             }
-            .foregroundStyle(.white)
+            .foregroundStyle(TrackColor.text(selected: selected))
             .padding(.horizontal, 10)
             HStack {
                 edgeHandle(alignment: .leading) { dx in
                     let origin = dragOrigin ?? (start, end)
                     dragOrigin = origin
-                    let s = max(0, min(shifted(origin.start, by: dx), origin.end - 0.2))
+                    let s = max(lowest, min(shifted(origin.start, by: dx), origin.end - 0.2))
                     liveRanges = [item: (s, origin.end)]
                     pendingCommit = { update(s, origin.end) }
                 }
@@ -429,7 +475,7 @@ struct EditorTimeline: View {
                 edgeHandle(alignment: .trailing) { dx in
                     let origin = dragOrigin ?? (start, end)
                     dragOrigin = origin
-                    let e = min(model.project.duration, max(shifted(origin.end, by: dx), origin.start + 0.2))
+                    let e = min(highest, max(shifted(origin.end, by: dx), origin.start + 0.2))
                     liveRanges = [item: (origin.start, e)]
                     pendingCommit = { update(origin.start, e) }
                 }
@@ -453,7 +499,7 @@ struct EditorTimeline: View {
                 dragOrigin = origin
                 let length = origin.end - origin.start
                 var s = shifted(origin.start, by: v.translation.width)
-                s = max(0, min(model.project.duration - length, s))
+                s = max(lowest, min(highest - length, s))
                 if groupOrigins.count > 1 {
                     let origins = groupOrigins
                     let d = model.clampedGroupDelta(origins: origins, delta: s - origin.start)
@@ -467,5 +513,33 @@ struct EditorTimeline: View {
             .onEnded { _ in finishDrag() })
         .simultaneousGesture(TapGesture().onEnded { model.select(item, extend: extendSelection) })
         .offset(x: x0)
+    }
+}
+
+
+/// Gives the timeline's scroll view the full-size scroller. With a trackpad
+/// macOS uses the thin overlay one, which is hard to see and to grab once
+/// the timeline is zoomed in. It still hides when everything fits.
+private struct FullSizeScroller: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { Probe() }
+    func updateNSView(_ nsView: NSView, context: Context) { (nsView as? Probe)?.apply() }
+
+    final class Probe: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            apply()
+            // macOS puts the overlay style back when the mouse/trackpad setting changes.
+            NotificationCenter.default.addObserver(self, selector: #selector(apply),
+                name: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil)
+        }
+
+        @objc func apply() {
+            DispatchQueue.main.async { [weak self] in
+                guard let scroll = self?.enclosingScrollView else { return }
+                if scroll.scrollerStyle != .legacy { scroll.scrollerStyle = .legacy }
+                scroll.autohidesScrollers = true
+                scroll.horizontalScroller?.controlSize = .regular
+            }
+        }
     }
 }

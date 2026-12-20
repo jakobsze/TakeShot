@@ -209,6 +209,10 @@ struct ViewportTrack {
     private var scale: [Double] = []
     private var fx: [Double] = []
     private var fy: [Double] = []
+    /// Sample indices where an instant zoom cut the camera (sample i-1 is before the cut,
+    /// sample i after it). Sampling never blends across a cut and motion blur ignores it,
+    /// so an instant zoom is a clean cut with no in-between or smeared frames.
+    private var cuts: [Int] = []
 
     init(project: Project, cursor: CursorTrack?) {
         let style = project.style
@@ -221,6 +225,9 @@ struct ViewportTrack {
         }
 
         let n = Int(duration * Self.rate) + 2
+        // A zoom that starts before the video (negative time) animates in during that
+        // run-up, so the video opens already zooming or zoomed in. Only samples from 0 are kept.
+        let preroll = Int((max(0, -(ranges.first?.start ?? 0)) * Self.rate).rounded(.up))
         scale.reserveCapacity(n); fx.reserveCapacity(n); fy.reserveCapacity(n)
         var ss = Spring1D(x: 1)
         var sx = Spring1D(x: 0.5)
@@ -233,7 +240,7 @@ struct ViewportTrack {
         let subDt = dt / Double(subSteps)
         var rangeIndex = 0
 
-        for i in 0..<n {
+        for i in -preroll..<n {
             let t = Double(i) * dt
             while rangeIndex < ranges.count, ranges[rangeIndex].end < t { rangeIndex += 1 }
             let active: ZoomRange? = (rangeIndex < ranges.count && ranges[rangeIndex].start <= t) ? ranges[rangeIndex] : nil
@@ -265,8 +272,10 @@ struct ViewportTrack {
             if entering {
                 if let r = effective, r.instant {
                     ss.snap(targetScale); sx.snap(follow.x); sy.snap(follow.y)
+                    if i > 0 { cuts.append(i) }
                 } else if effective == nil, let previous = ranges.first(where: { $0.id == currentRangeID }), previous.instant {
                     ss.snap(1)
+                    if i > 0 { cuts.append(i) }
                 }
                 currentRangeID = effective?.id
                 if let effective { lastRange = effective }
@@ -277,10 +286,18 @@ struct ViewportTrack {
                 sx.step(toward: follow.x, config: style.zoomSpring, dt: subDt)
                 sy.step(toward: follow.y, config: style.zoomSpring, dt: subDt)
             }
+            guard i >= 0 else { continue }
             scale.append(max(1, ss.x))
             fx.append(sx.x)
             fy.append(sy.x)
         }
+    }
+
+    /// True if an instant-zoom cut falls in the time span (a, b].
+    private func hasCut(from a: Double, to b: Double) -> Bool {
+        guard !cuts.isEmpty else { return false }
+        let lo = a * Self.rate, hi = b * Self.rate
+        return cuts.contains { Double($0) > lo && Double($0) <= hi }
     }
 
     private func sample(_ array: [Double], at t: Double) -> Double {
@@ -288,6 +305,8 @@ struct ViewportTrack {
         let f = max(0, t) * Self.rate
         let i = Int(f)
         if i >= array.count - 1 { return array[array.count - 1] }
+        // Hold the value before an instant cut instead of blending into it.
+        if !cuts.isEmpty, cuts.contains(i + 1) { return array[i] }
         return array[i] + (array[i + 1] - array[i]) * (f - Double(i))
     }
 
@@ -299,6 +318,8 @@ struct ViewportTrack {
     /// d(scale)/dt and d(focal)/dt, for motion blur.
     func derivative(at t: Double) -> (dScale: Double, dFocal: CGVector) {
         let h = 1 / Self.rate
+        // An instant zoom jumps: no camera motion (and so no blur) across the cut.
+        if hasCut(from: t - h, to: t + h) { return (0, CGVector(dx: 0, dy: 0)) }
         let a = state(at: t - h), b = state(at: t + h)
         return ((b.scale - a.scale) / (2 * h), CGVector(dx: (b.focal.x - a.focal.x) / (2 * h), dy: (b.focal.y - a.focal.y) / (2 * h)))
     }

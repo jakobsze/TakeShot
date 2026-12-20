@@ -14,6 +14,34 @@ struct LabeledSlider: View {
     @State private var dragValue: Double?
 
     var body: some View {
+        if Theme.isGraphite {
+            TrackSlider(label: label, value: dragValue ?? value, range: range,
+                        onChange: { dragValue = $0; value = $0; if !isDragging { DispatchQueue.main.async { dragValue = nil } } },
+                        onEditing: edit) {
+                field.padding(.horizontal, 4)
+            }
+        } else {
+            row
+        }
+    }
+
+    @State private var isDragging = false
+
+    private func edit(_ editing: Bool) {
+        isDragging = editing
+        sliderEditing(editing)
+        // After the editor has applied the value (also deferred), so
+        // the knob doesn't flash back to the old value.
+        if !editing { DispatchQueue.main.async { dragValue = nil } }
+    }
+
+    private var field: some View {
+        ValueField(label: label, value: Binding(get: { dragValue ?? value }, set: { value = $0 }),
+                   range: range, format: format, suffix: suffix)
+            .fixedSize()
+    }
+
+    private var row: some View {
         LabeledContent(label) {
             HStack(spacing: 8) {
                 // The slider only ever takes the row's width: on newer macOS its
@@ -21,21 +49,21 @@ struct LabeledSlider: View {
                 // could widen the row, the whole inspector form re-laid out wider
                 // for a frame (the panel flickered during drags).
                 Slider(value: Binding(get: { dragValue ?? value }, set: { dragValue = $0; value = $0 }), in: range,
-                       onEditingChanged: { editing in
-                           sliderEditing(editing)
-                           // After the editor has applied the value (also deferred), so
-                           // the knob doesn't flash back to the old value.
-                           if !editing { DispatchQueue.main.async { dragValue = nil } }
-                       })
+                       onEditingChanged: edit)
                     .labelsHidden()
                     .accessibilityLabel(label)
                     .frame(minWidth: 60, maxWidth: .infinity)
-                ValueField(label: label, value: Binding(get: { dragValue ?? value }, set: { value = $0 }),
-                           range: range, format: format, suffix: suffix)
-                    .fixedSize()
+                field
             }
             .frame(minWidth: 150, maxWidth: .infinity)
         }
+    }
+}
+
+/// The field's own box, except inside a `TrackSlider`, which draws one around everything.
+private struct ValueFieldBox: ViewModifier {
+    func body(content: Content) -> some View {
+        if Theme.isGraphite { content.textFieldStyle(.plain) } else { content.textFieldStyle(.roundedBorder) }
     }
 }
 
@@ -57,9 +85,9 @@ struct ValueField: View {
     var body: some View {
         TextField(label, text: $text)
             .labelsHidden()
-            .textFieldStyle(.roundedBorder)
+            .modifier(ValueFieldBox())
             .font(.caption.monospacedDigit())
-            .multilineTextAlignment(.trailing)
+            .multilineTextAlignment(Theme.isGraphite ? .center : .trailing)
             .frame(width: 58)
             .focused($focused)
             .onAppear { text = formatted }
@@ -68,8 +96,33 @@ struct ValueField: View {
             // Leave the field after Return so editor shortcuts (Space, arrows) work again.
             .onSubmit { commit(); focused = false }
             .onExitCommand { text = formatted; focused = false }
+            // ↑/↓ step the value and apply it at once (⇧ ×10). Quick presses share one
+            // undo step: the editor coalesces changes to the same setting within a second.
+            .arrowKeySteps(active: focused) { direction, flags in step(direction, flags) }
             .accessibilityLabel("\(label) value")
-            .help("Type a value between \(String(format: format, range.lowerBound))\(suffix) and \(String(format: format, range.upperBound))\(suffix)")
+            .help("Type a value between \(String(format: format, range.lowerBound))\(suffix) and \(String(format: format, range.upperBound))\(suffix). ↑/↓ change it (⇧ ×10).")
+    }
+
+    /// One arrow-key step: the smallest change the field shows ("%.1f" → 0.1; ⇧ ten of them),
+    /// never past the range. (No smaller ⌥ step: the field couldn't show it.)
+    private func step(_ direction: Int, _ flags: NSEvent.ModifierFlags) {
+        let unit = Self.stepSize(for: format)
+        let size = flags.contains(.shift) ? unit * 10 : unit
+        // Start from what is typed if it is a number, so ↑ after typing "2" gives 2.1, not value + 0.1.
+        let base = Self.number(in: text) ?? value
+        // Rounded to what the field shows, so 0.07 + 0.1 is 0.17 (not snapped to 0.2) and
+        // floating-point dust never piles up.
+        let stepped = ((base + Double(direction) * size) / unit).rounded() * unit
+        let clamped = min(max(stepped, range.lowerBound), range.upperBound)
+        if clamped != value { value = clamped }
+        text = String(format: format, clamped) + suffix
+    }
+
+    /// 10^-decimals of a printf format such as "%.2f" or "%.1fx"; 1 for "%.0f" or no decimals.
+    static func stepSize(for format: String) -> Double {
+        guard let match = format.range(of: #"%\.(\d)f"#, options: .regularExpression),
+              let digits = Int(format[match].dropFirst(2).dropLast()) else { return 1 }
+        return pow(10, -Double(digits))
     }
 
     private func commit() {
@@ -86,6 +139,58 @@ struct ValueField: View {
         let cleaned = text.replacingOccurrences(of: ",", with: ".")
         guard let match = cleaned.range(of: #"-?(\d+(\.\d*)?|\.\d+)"#, options: .regularExpression) else { return nil }
         return Double(cleaned[match])
+    }
+}
+
+/// While `active` (its text field has the typing cursor), ↑ and ↓ in this window call `onStep`
+/// with +1 / -1 and the modifier keys held, instead of moving the text cursor. ⌘ and ⌃ arrows
+/// are left alone.
+struct ArrowKeyStepper: NSViewRepresentable {
+    let active: Bool
+    let onStep: (Int, NSEvent.ModifierFlags) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        let coordinator = context.coordinator
+        coordinator.view = view
+        coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak coordinator] event in
+            guard let coordinator, coordinator.active,
+                  event.keyCode == 126 || event.keyCode == 125,
+                  let window = coordinator.view?.window, event.window === window,
+                  event.modifierFlags.intersection([.command, .control]).isEmpty else { return event }
+            coordinator.onStep(event.keyCode == 126 ? 1 : -1, event.modifierFlags)
+            return nil
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.active = active
+        context.coordinator.onStep = onStep
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(active: active, onStep: onStep) }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        if let monitor = coordinator.monitor { NSEvent.removeMonitor(monitor) }
+    }
+
+    final class Coordinator {
+        var active: Bool
+        var onStep: (Int, NSEvent.ModifierFlags) -> Void
+        weak var view: NSView?
+        var monitor: Any?
+        init(active: Bool, onStep: @escaping (Int, NSEvent.ModifierFlags) -> Void) {
+            self.active = active
+            self.onStep = onStep
+        }
+    }
+}
+
+extension View {
+    /// ↑/↓ step a number field while it is being edited; see `ArrowKeyStepper`.
+    func arrowKeySteps(active: Bool, _ onStep: @escaping (Int, NSEvent.ModifierFlags) -> Void) -> some View {
+        background(ArrowKeyStepper(active: active, onStep: onStep))
     }
 }
 
@@ -154,13 +259,16 @@ struct RectEditorView: View {
     let image: CGImage?
     let aspect: CGFloat
     @Binding var rect: CGRect
-    var tint: Color = .accentColor
+    var tint: Color = Theme.accent
     var dimOutside = true
     /// Off for the crop: every crop change rebuilds the video composition, so while dragging the
     /// box is drawn from a local draft and the binding is set once, on release.
     var commitWhileDragging = true
     /// Keep the rect's current shape on every drag (corners and edges), as if ⇧ were held.
     var lockAspect = false
+    /// With `commitWhileDragging` off: called with the in-progress rect on every drag step, and
+    /// nil on release, so numbers next to the editor (the crop's X/Y/W/H) can follow the drag live.
+    var onDraft: ((CGRect?) -> Void)? = nil
 
     @State private var dragStart: CGRect?
     @State private var draft: CGRect?
@@ -168,13 +276,14 @@ struct RectEditorView: View {
     private var shown: CGRect { draft ?? rect }
 
     private func update(_ n: CGRect) {
-        if commitWhileDragging { rect = n } else { draft = n }
+        if commitWhileDragging { rect = n } else { draft = n; onDraft?(n) }
     }
 
     private func endDrag() {
         if let d = draft { rect = d }
         draft = nil
         dragStart = nil
+        onDraft?(nil)
     }
 
     /// Drags are measured in the editor's own space. The box and handles move while they are
@@ -314,15 +423,22 @@ struct RectEditorView: View {
 }
 
 /// Shows a recording frame with a draggable focus point (manual zoom target).
+/// While dragging, the point is drawn from a local draft and the editor runs a live edit (like a
+/// slider): the main preview follows every step, and the project is published once, on release.
 struct PointPickerView: View {
     let image: CGImage?
     let aspect: CGFloat
     @Binding var point: CGPoint
     var zoomScale: Double
+    /// Called once when a drag starts (the editor shows this zoom in the main preview).
+    var onEditingBegan: (() -> Void)? = nil
+    @Environment(\.sliderEditing) private var sliderEditing
+    @State private var draft: CGPoint?
 
     var body: some View {
         GeometryReader { geo in
             let size = geo.size
+            let point = draft ?? self.point
             let w = size.width / CGFloat(max(1, zoomScale)), h = size.height / CGFloat(max(1, zoomScale))
             let cx = min(max(point.x * size.width, w / 2), size.width - w / 2)
             let cy = min(max(point.y * size.height, h / 2), size.height - h / 2)
@@ -333,16 +449,26 @@ struct PointPickerView: View {
                     Rectangle().fill(Color.black.opacity(0.6))
                 }
                 Rectangle()
-                    .strokeBorder(Color.accentColor, lineWidth: 2)
-                    .background(Color.accentColor.opacity(0.15))
+                    .strokeBorder(Theme.accent, lineWidth: 2)
+                    .background(Theme.accent.opacity(0.15))
                     .frame(width: w, height: h)
                     .offset(x: cx - w / 2, y: cy - h / 2)
-                Circle().fill(Color.accentColor).frame(width: 10, height: 10)
+                Circle().fill(Theme.accent).frame(width: 10, height: 10)
                     .offset(x: point.x * size.width - 5, y: point.y * size.height - 5)
             }
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0).onChanged { v in
-                point = CGPoint(x: min(max(0, v.location.x / size.width), 1), y: min(max(0, v.location.y / size.height), 1))
+                if draft == nil {
+                    sliderEditing(true)
+                    onEditingBegan?()
+                }
+                let p = CGPoint(x: min(max(0, v.location.x / size.width), 1), y: min(max(0, v.location.y / size.height), 1))
+                draft = p
+                self.point = p
+            }.onEnded { _ in
+                sliderEditing(false)
+                // After the editor has published the final point, so the box doesn't jump back.
+                DispatchQueue.main.async { draft = nil }
             })
         }
         .aspectRatio(aspect, contentMode: .fit)
@@ -371,7 +497,7 @@ struct WallpaperThumb: View {
             }
             .clipped()
         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(selected ? Color.accentColor : Color.clear, lineWidth: 2.5))
+        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(selected ? Theme.accent : Color.clear, lineWidth: 2.5))
         .help(wallpaper.name)
         .task(id: wallpaper.thumbnailPath) {
             let path = wallpaper.thumbnailPath
@@ -436,7 +562,7 @@ struct TabStrip<Option: Hashable>: View {
                         .background {
                             if selected {
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(accented ? Color.accentColor : Color.primary.opacity(0.15))
+                                    .fill(Theme.isGraphite ? Theme.pressed : (accented ? Theme.accent : Color.primary.opacity(0.15)))
                             }
                         }
                         .contentShape(Rectangle())

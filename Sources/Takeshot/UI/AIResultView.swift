@@ -14,7 +14,7 @@ struct AIResultView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(task.label, systemImage: task.icon).font(.title2.weight(.semibold))
+            Label(task.label, symbol: task.icon).font(.title2.weight(.semibold))
             if working {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -22,7 +22,7 @@ struct AIResultView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let error {
-                Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Label(error, symbol: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
                 TextEditor(text: $text)
@@ -41,12 +41,14 @@ struct AIResultView: View {
                 }
                 .disabled(working || text.isEmpty)
                 Button("Done") { isPresented = false }
-                    .buttonStyle(.borderedProminent)
+                    .prominentButton()
                     .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
         .frame(width: 560, height: 440)
+        .panelBackground()
+        .appStyle()
         .task { await run() }
     }
 

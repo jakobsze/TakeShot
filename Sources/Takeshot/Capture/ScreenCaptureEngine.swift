@@ -166,7 +166,8 @@ final class ScreenCaptureEngine: NSObject {
         config.width = pixelWidth
         config.height = pixelHeight
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-        config.showsCursor = false
+        // TAKESHOT_TEST_SHOW_CURSOR=1 burns the system cursor into the video (to check cursor alignment).
+        config.showsCursor = ProcessInfo.processInfo.environment["TAKESHOT_TEST_SHOW_CURSOR"] == "1"
         config.pixelFormat = kCVPixelFormatType_32BGRA
         // A 5K BGRA frame is ~59 MB; a shorter queue keeps memory in check.
         config.queueDepth = max(pixelWidth, pixelHeight) > 3840 ? 5 : 8

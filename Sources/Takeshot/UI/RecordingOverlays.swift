@@ -129,7 +129,7 @@ private struct RecordingWidgetView: View {
         let layout = vertical ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 12))
         return layout {
             Circle()
-                .fill(recorder.isPaused ? Color(nsColor: .systemYellow) : Color(nsColor: .systemRed))
+                .fill(recorder.isPaused ? Color(nsColor: .systemYellow) : Theme.record)
                 .frame(width: 10, height: 10)
                 .opacity(recorder.isPaused ? 1 : (pulse ? 0.35 : 1))
                 .animation(.easeInOut(duration: 0.8).repeatForever(), value: pulse)
@@ -145,10 +145,7 @@ private struct RecordingWidgetView: View {
             widgetButton("arrow.counterclockwise", help: "Restart recording") { recorder.restartRecording() }
             widgetButton("trash", help: "Cancel and discard (⌥⇧⌘X)") { recorder.cancelRecording() }
             Button { recorder.toggleRecording() } label: {
-                Image(systemName: "stop.circle.fill")
-                    .symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, Color(nsColor: .systemRed))
-                    .font(.system(size: 28))
+                RecordGlyph(stop: true, outer: Theme.record, inner: .white)
             }
             .buttonStyle(.plain)
             .help("Stop recording (⌥⇧⌘R)")
@@ -162,7 +159,7 @@ private struct RecordingWidgetView: View {
 
     private func widgetButton(_ icon: String, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: icon).font(.callout.weight(.semibold)).foregroundStyle(.primary)
+            symbolImage(icon, size: 15).font(.callout.weight(.semibold)).foregroundStyle(.primary)
                 .frame(width: 28, height: 28)
                 .background(Circle().fill(Color.primary.opacity(0.08)))
         }

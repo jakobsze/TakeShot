@@ -1,18 +1,124 @@
 import Foundation
 import CoreGraphics
 import CoreImage
+import ImageIO
 
-/// Draws the device frames (laptop, desktop display, phone) around the
-/// recording's card, with soft highlights so they read as solid objects.
-/// Everything is drawn here; no images from anywhere else.
+/// Device artwork for the laptop, phone and tablet frames: our own generic
+/// designs, drawn by `scripts/draw-devices.swift` (Resources/Devices/*.png, 4x
+/// the design size; sizes here must match the script). The screen is a
+/// transparent hole: the recording is fitted into it, on black, and the art
+/// goes on top. If an image is missing the frame falls back to the drawn one below.
+struct DeviceArt {
+    let file: String
+    /// Design size of the whole artwork, in points.
+    let size: CGSize
+    /// The screen inside it (top-left origin, points).
+    let screen: CGRect
+    let screenRadius: CGFloat
+    /// Turned on its side (top to the left).
+    var rotated = false
+    /// The user's own frame; the picture and screen shape come from it.
+    var custom: CustomFrame?
+
+    static let laptop = DeviceArt(file: "laptop", size: CGSize(width: 1216, height: 694),
+                                  screen: CGRect(x: 130, y: 26, width: 956, height: 597.5), screenRadius: 6)
+    static let phone = DeviceArt(file: "phone", size: CGSize(width: 432, height: 906),
+                                 screen: CGRect(x: 18, y: 26, width: 394, height: 854), screenRadius: 34)
+    static let tablet = DeviceArt(file: "tablet", size: CGSize(width: 1120, height: 724),
+                                  screen: CGRect(x: 32, y: 33, width: 1056, height: 660), screenRadius: 12)
+
+    /// The art for a device, if it has artwork and the image is in the app. The
+    /// phone (drawn upright) turns for a landscape recording, the tablet (drawn
+    /// landscape) for a portrait one.
+    static func spec(_ device: DeviceFrame, sourceAspect: CGFloat, customName: String = "") -> DeviceArt? {
+        var art: DeviceArt
+        switch device {
+        case .laptop: art = laptop
+        case .phone: art = phone; art.rotated = sourceAspect > 1
+        case .tablet: art = tablet; art.rotated = sourceAspect < 1
+        case .none, .display: return nil
+        case .custom:
+            guard let f = CustomFrameStore.frame(customName) else { return nil }
+            // An upright device (a phone) turns for a landscape recording. A wide one
+            // never turns: it may be a laptop.
+            let turned = f.screen.height > f.screen.width * 1.2 && sourceAspect > 1
+            return DeviceArt(file: "custom/" + customName, size: f.bounds.size,
+                             screen: f.screen.offsetBy(dx: -f.bounds.minX, dy: -f.bounds.minY), screenRadius: 0,
+                             rotated: turned, custom: f)
+        }
+        return image(art.file) == nil ? nil : art
+    }
+
+    /// Size and screen as laid out (after turning).
+    var layoutSize: CGSize { rotated ? CGSize(width: size.height, height: size.width) : size }
+    var layoutScreen: CGRect { turn(screen) }
+    private func turn(_ r: CGRect) -> CGRect {
+        // Top goes to the left: (x, y) -> (y, W - x).
+        rotated ? CGRect(x: r.minY, y: size.width - r.maxX, width: r.height, height: r.width) : r
+    }
+
+    private static let lock = NSLock()
+    private static var images: [String: CGImage] = [:]
+    private static var missing: Set<String> = []
+    static func image(_ file: String) -> CGImage? {
+        lock.lock(); defer { lock.unlock() }
+        if let i = images[file] { return i }
+        if missing.contains(file) { return nil }
+        guard let url = Bundle.main.resourceURL?.appendingPathComponent("Devices/\(file).png"),
+              let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let img = CGImageSourceCreateImageAtIndex(src, 0, nil)
+        else { missing.insert(file); return nil }
+        images[file] = img
+        return img
+    }
+
+    /// The art scaled to `pixelSize` (already turned).
+    func rendered(pixelSize: CGSize) -> CGImage? {
+        guard let src = custom.map({ $0.image.cropping(to: $0.bounds) }) ?? Self.image(file) else { return nil }
+        return draw(src, pixelSize: pixelSize)
+    }
+
+    /// For the user's own frame: its screen shape in black, at `pixelSize`.
+    func renderedScreen(pixelSize: CGSize) -> CGImage? {
+        guard let custom, let mask = custom.screenMask.cropping(to: custom.bounds) else { return nil }
+        return draw(mask, pixelSize: pixelSize, asMask: true)
+    }
+
+    private func draw(_ src: CGImage, pixelSize: CGSize, asMask: Bool = false) -> CGImage? {
+        let w = Int(pixelSize.width.rounded()), h = Int(pixelSize.height.rounded())
+        guard w > 0, h > 0, w < 16384, h < 16384,
+              let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        c.interpolationQuality = .high
+        if rotated {
+            // Turn counter-clockwise so the top ends up on the left.
+            c.translateBy(x: CGFloat(w), y: 0)
+            c.rotate(by: .pi / 2)
+        }
+        let rect = CGRect(x: 0, y: 0, width: rotated ? h : w, height: rotated ? w : h)
+        if asMask {
+            c.clip(to: rect, mask: src)
+            c.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1))
+            c.fill(rect)
+        } else {
+            c.draw(src, in: rect)
+        }
+        return c.makeImage()
+    }
+}
+
+/// Draws the device frames that have no artwork (desktop display, and the
+/// fallback for the others) around the recording's card, with soft highlights
+/// so they read as solid objects.
 enum DeviceChrome {
     /// Bezel thickness around the screen.
     static func bezel(_ device: DeviceFrame, card: CGRect) -> CGFloat {
         switch device {
-        case .none: return 0
+        case .none, .custom: return 0
         case .laptop: return card.width * 0.022
         case .display: return card.width * 0.018
-        case .phone: return min(card.width, card.height) * 0.045
+        case .phone, .tablet: return min(card.width, card.height) * 0.045
         }
     }
 

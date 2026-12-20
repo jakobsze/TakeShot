@@ -13,14 +13,17 @@ Takeshot is free. If it saves you time, you can support its development:
 - Pause, resume, restart or discard while recording
 - Automatic zooms that follow your clicks, plus a smooth, resizable cursor
 - Camera bubble, built-in wallpapers, your own pictures and videos, rounded corners and shadows
-- On-device captions you can edit, import and export (SRT, VTT); cut by editing the transcript
-- Logo, intro and outro cards, device frames and cursor styles
+- On-device captions you can edit, import and export (SRT, VTT); cut by editing the transcript.
+  Optionally download a speech model once (264 MB) for better captions in 99 languages, made on your Mac
+- Text, arrows and pictures (also animated GIFs) on the video, plus blur, pixelate and spotlight, all moved
+  and resized right on the preview
+- Logo, intro and outro cards, device frames (also your own) and cursor styles
 - Export to MP4, MOV (including ProRes and transparent backgrounds), GIF or animated PNG
 - Optional upload to your own Google Drive or Dropbox, with a link to copy
 - A small recording pill you can dock to any edge or corner of the screen
 - Automatic updates
 
-Requires macOS 13 or later, on Apple Silicon or Intel.
+Requires macOS 13.3 or later, on Apple Silicon or Intel.
 
 ## Install
 
@@ -55,5 +58,7 @@ falls back to ad-hoc signing otherwise (macOS then asks for permissions again af
 
 ## Acknowledgements
 
-Automatic updates use [Sparkle](https://sparkle-project.org) (MIT License). Its license text ships
-inside the app at `Takeshot.app/Contents/Resources/Sparkle-LICENSE.txt`.
+Automatic updates use [Sparkle](https://sparkle-project.org) (MIT License). Captions use
+[whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT License). Icons are from
+[Tabler Icons](https://tabler.io/icons) (MIT License). Their license texts ship inside the app in
+`Takeshot.app/Contents/Resources/` (`Sparkle-LICENSE.txt`, `whisper-LICENSE.txt`, `Tabler-LICENSE.txt`).

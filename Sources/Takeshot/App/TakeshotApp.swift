@@ -47,6 +47,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { false }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        // With the speech model still loaded, the normal exit crashes in whisper.cpp's cleanup.
+        if WhisperTranscriber.isRunning { _exit(0) }
+    }
+
     /// `takeshot://` automation links (see `URLCommands`).
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls { URLCommands.handle(url) }
@@ -54,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         RenderAssets.prepare()
+        Theme.applyAppearance()
         if DebugHooks.runIfRequested() || TestHarness.runIfRequested() { return }
         NSApp.setActivationPolicy(AppSettings.shared.showInDock ? .regular : .accessory)
         AppUpdater.shared.start()
@@ -92,7 +98,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let spec = ProcessInfo.processInfo.environment["TAKESHOT_TEST_DRAG"] {
             let v = spec.split(separator: ",").compactMap { Double($0) }
             if v.count == 4 {
-                DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+                // TAKESHOT_TEST_DRAG_DELAY=<s>: seconds after launch before the drag starts (default 2).
+                let delay = Double(ProcessInfo.processInfo.environment["TAKESHOT_TEST_DRAG_DELAY"] ?? "") ?? 2
+                DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
                     func post(_ type: CGEventType, _ x: Double, _ y: Double) {
                         CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: CGPoint(x: x, y: y), mouseButton: .left)?.post(tap: .cghidEventTap)
                     }
@@ -103,7 +111,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         post(.leftMouseDragged, v[0] + (v[2] - v[0]) * f, v[1] + (v[3] - v[1]) * f)
                         usleep(15_000)
                     }
-                    usleep(200_000)
+                    // TAKESHOT_TEST_DRAG_HOLD=<s> keeps the button down at the end (to screenshot mid-drag).
+                    let hold = Double(ProcessInfo.processInfo.environment["TAKESHOT_TEST_DRAG_HOLD"] ?? "") ?? 0.2
+                    usleep(useconds_t(max(0, hold) * 1_000_000))
                     post(.leftMouseUp, v[2], v[3])
                     NSLog("TESTDRAG: released at \(v[2]),\(v[3]) axTrusted=\(AXIsProcessTrusted())")
                 }
@@ -405,11 +415,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// color into the symbol image itself via a palette configuration, and
     /// marking the result non-template, is what actually renders in color.
     private static func coloredSymbol(_ name: String, color: NSColor) -> NSImage? {
-        guard let base = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return nil }
+        guard let base = symbolNSImage(name, size: 18) else { return nil }
+        if IconSet.tabler { return tinted(base, color) }
         let config = NSImage.SymbolConfiguration(paletteColors: [color])
         let colored = base.withSymbolConfiguration(config)
         colored?.isTemplate = false
         return colored
+    }
+
+    /// A template icon drawn in one colour (Tabler icons are plain images, not symbols).
+    private static func tinted(_ image: NSImage, _ color: NSColor) -> NSImage {
+        let out = NSImage(size: image.size, flipped: false) { rect in
+            image.draw(in: rect)
+            color.set()
+            rect.fill(using: .sourceAtop)
+            return true
+        }
+        out.isTemplate = false
+        return out
     }
 
     private func applyIdleMenu() {
@@ -591,7 +614,7 @@ struct TakeshotApp: App {
 
         WindowGroup("Editor", for: URL.self) { $folder in
             if let folder {
-                EditorView(folder: folder)
+                EditorView(folder: folder).appStyle()
             }
         }
         .defaultSize(width: 1320, height: 860)
@@ -599,12 +622,12 @@ struct TakeshotApp: App {
         .handlesExternalEvents(matching: [])
 
         Window("Recordings", id: "projects") {
-            ProjectsWindow()
+            ProjectsWindow().appStyle()
         }
         .defaultSize(width: 900, height: 620)
 
         Settings {
-            SettingsView()
+            SettingsView().appStyle()
         }
     }
 }

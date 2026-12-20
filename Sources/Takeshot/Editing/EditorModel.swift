@@ -9,6 +9,7 @@ enum EditorSelection: Hashable {
     case mask(UUID)
     case layout(UUID)
     case caption(UUID)
+    case annotation(UUID)
 }
 
 /// All editor state for one project: the project document with undo/redo,
@@ -162,6 +163,8 @@ final class EditorModel: ObservableObject {
     /// goes back to the playhead's frame when `t` is nil. Does nothing while
     /// playing.
     func previewHover(at t: Double?) {
+        // The drag test must not depend on where the real mouse is.
+        if ProcessInfo.processInfo.environment["TAKESHOT_TEST_WINDOW_DRAG"] != nil { return }
         guard !isPlaying else {
             if hoverTime != nil { hoverTime = nil }
             return
@@ -318,6 +321,7 @@ final class EditorModel: ObservableObject {
             && (sa.backgroundType != sb.backgroundType || sa.backgroundVideoPath != sb.backgroundVideoPath)
         return a.clips != b.clips || videoBackgroundChanged
             || sa.aspectRatio != sb.aspectRatio || sa.cropRect != sb.cropRect
+            || sa.customWidth != sb.customWidth || sa.customHeight != sb.customHeight
             || sa.masterVolume != sb.masterVolume || sa.microphoneVolume != sb.microphoneVolume || sa.systemAudioVolume != sb.systemAudioVolume
             || sa.muteMicrophone != sb.muteMicrophone || sa.muteSystemAudio != sb.muteSystemAudio || sa.improveMicrophone != sb.improveMicrophone
             || sa.backgroundMusicPath != sb.backgroundMusicPath || sa.backgroundMusicVolume != sb.backgroundMusicVolume || sa.muteBackgroundMusic != sb.muteBackgroundMusic
@@ -442,6 +446,7 @@ final class EditorModel: ObservableObject {
         case .mask(let id): return project.masks.contains { $0.id == id }
         case .layout(let id): return project.layouts.contains { $0.id == id }
         case .caption(let id): return project.captions.contains { $0.id == id }
+        case .annotation(let id): return project.annotations.contains { $0.id == id }
         }
     }
 
@@ -491,6 +496,7 @@ final class EditorModel: ObservableObject {
                 case .mask(let id): p.masks.removeAll { $0.id == id }
                 case .layout(let id): p.layouts.removeAll { $0.id == id }
                 case .caption(let id): p.captions.removeAll { $0.id == id }
+                case .annotation(let id): p.annotations.removeAll { $0.id == id }
                 }
             }
         }
@@ -506,6 +512,7 @@ final class EditorModel: ObservableObject {
         case .mask(let id): return project.masks.first { $0.id == id }.map { ($0.start, $0.end) }
         case .layout(let id): return project.layouts.first { $0.id == id }.map { ($0.start, $0.end) }
         case .caption(let id): return project.captions.first { $0.id == id }.map { ($0.start, $0.end) }
+        case .annotation(let id): return project.annotations.first { $0.id == id }.map { ($0.start, $0.end) }
         case .clip: return nil
         }
     }
@@ -526,6 +533,8 @@ final class EditorModel: ObservableObject {
                     if let i = p.layouts.firstIndex(where: { $0.id == id }) { p.layouts[i].start = o.start + d; p.layouts[i].end = o.end + d }
                 case .caption(let id):
                     if let i = p.captions.firstIndex(where: { $0.id == id }) { p.captions[i].start = o.start + d; p.captions[i].end = o.end + d }
+                case .annotation(let id):
+                    if let i = p.annotations.firstIndex(where: { $0.id == id }) { p.annotations[i].start = o.start + d; p.annotations[i].end = o.end + d }
                 case .clip: break
                 }
             }
@@ -592,9 +601,16 @@ final class EditorModel: ObservableObject {
 
     /// The group-move offset `moveRanges` will use: keeps the whole group inside the recording.
     func clampedGroupDelta(origins: [EditorSelection: (start: Double, end: Double)], delta: Double) -> Double {
-        let minStart = origins.values.map(\.start).min() ?? 0
-        let maxEnd = origins.values.map(\.end).max() ?? 0
-        return max(-minStart, min(project.duration - maxEnd, delta))
+        // Zooms may sit partly outside the video; everything else stays inside it.
+        var low = -Double.infinity, high = Double.infinity
+        for (item, o) in origins {
+            var extra = 0.0
+            if case .zoom = item { extra = ZoomRange.maxOverhang }
+            low = max(low, -extra - o.start)
+            high = min(high, project.duration + extra - o.end)
+        }
+        guard low <= high else { return 0 }
+        return max(low, min(high, delta))
     }
 
     func resetCuts() {
@@ -710,9 +726,24 @@ final class EditorModel: ObservableObject {
         mutate(coalesce.map { "\($0)-\(id)" }) { p in
             guard let i = p.zoomRanges.firstIndex(where: { $0.id == id }) else { return }
             change(&p.zoomRanges[i])
-            p.zoomRanges[i].start = max(0, p.zoomRanges[i].start)
-            p.zoomRanges[i].end = min(p.duration, max(p.zoomRanges[i].start + 0.2, p.zoomRanges[i].end))
+            // Zooms may reach a little outside the video (see ZoomRange.maxOverhang).
+            p.zoomRanges[i].start = max(-ZoomRange.maxOverhang, p.zoomRanges[i].start)
+            p.zoomRanges[i].end = min(p.duration + ZoomRange.maxOverhang, max(p.zoomRanges[i].start + 0.2, p.zoomRanges[i].end))
         }
+    }
+
+    /// While a zoom's level or target is edited in the inspector, the main preview should show
+    /// that zoom: if the playhead isn't well inside it, pause and move the playhead to the zoom's
+    /// middle (the zoom-in and zoom-out animations sit at its ends). Does nothing if it's already there.
+    func showZoomInPreview(_ id: UUID) {
+        guard let zoom = (liveProject ?? project).zoomRanges.first(where: { $0.id == id }) else { return }
+        let start = max(0, zoom.start), end = min(project.duration, zoom.end)
+        guard end > start else { return }
+        let margin = min(0.6, (end - start) / 3)
+        let now = sourceTimeAtPlayhead
+        if now >= start + margin && now <= end - margin { return }
+        pause()
+        seek(to: renderState.clipMap.outputTimeClamped(atSource: (start + end) / 2))
     }
 
     /// Makes one zoom's blur settings the project defaults and clears every
@@ -784,6 +815,118 @@ final class EditorModel: ObservableObject {
         mutate { $0.layouts.removeAll { $0.id == id } }
     }
 
+    // MARK: - Annotations
+
+    func addText() {
+        addAnnotation(Annotation(start: 0, end: 0, kind: .text, y: 0.16, text: "Your text", background: .dark, animation: .rise))
+    }
+
+    /// Points at the cursor when it is there, otherwise at the middle of the recording.
+    func addArrow() {
+        let s = sourceTimeAtPlayhead
+        let space = renderState.annotationSpace(at: s, canvas: previewCanvas)
+        let visible = space.content.intersection(CGRect(origin: .zero, size: previewCanvas)).insetBy(dx: 10, dy: 10)
+        var tip = CGPoint(x: visible.midX, y: visible.midY)
+        if let c = renderState.cursor.position(at: s) {
+            let p = space.point(c.x, c.y, follows: true)
+            if visible.contains(p) { tip = p }
+        }
+        // The tail goes towards the middle, so it isn't cut off at the video's edge.
+        let reach = min(previewCanvas.width, previewCanvas.height) * 0.17
+        let tail = CGPoint(x: tip.x + (tip.x > previewCanvas.width / 2 ? -reach : reach), y: tip.y + (tip.y > previewCanvas.height / 2 ? -reach : reach))
+        let a = space.position(of: tip, follows: true), b = space.position(of: tail, follows: true)
+        addAnnotation(Annotation(start: 0, end: 0, kind: .arrow, followsRecording: true, x: a.x, y: a.y, tailX: b.x, tailY: b.y,
+                                 colorHex: "FF3B30", animation: .typewriter))
+    }
+
+    /// Copies the picture into the project, so it stays with it. `replacing`: swaps an existing one's file.
+    func addImage(from url: URL, replacing id: UUID? = nil) {
+        guard AnnotationRenderer.canRead(url) else {
+            errorMessage = "“\(url.lastPathComponent)” isn't a picture Takeshot can read. Use PNG, JPEG or GIF."
+            return
+        }
+        let file = UUID().uuidString + "." + url.pathExtension.lowercased()
+        let target = folder.appendingPathComponent(Annotation.imageFolder, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: url, to: target.appendingPathComponent(file))
+        } catch {
+            errorMessage = "Couldn't add the picture: \(error.localizedDescription)"
+            return
+        }
+        if let id {
+            // The old file stays, for undo.
+            updateAnnotation(id) { $0.imageFile = file; $0.imageName = url.lastPathComponent }
+        } else {
+            addAnnotation(Annotation(start: 0, end: 0, kind: .image, animation: .pop, imageFile: file, imageName: url.lastPathComponent))
+        }
+    }
+
+    private func addAnnotation(_ new: Annotation) {
+        var a = new
+        a.start = min(sourceTimeAtPlayhead, max(0, project.duration - 1))
+        a.end = min(project.duration, a.start + 4)
+        mutate { $0.annotations.append(a) }
+        selection = .annotation(a.id)
+        showAnnotationInPreview(a.id)
+    }
+
+    func updateAnnotation(_ id: UUID, coalesce: String? = nil, _ change: (inout Annotation) -> Void) {
+        mutate(coalesce.map { "\($0)-\(id)" }) { p in
+            guard let i = p.annotations.firstIndex(where: { $0.id == id }) else { return }
+            change(&p.annotations[i])
+            p.annotations[i].start = max(0, min(p.annotations[i].start, p.duration - 0.2))
+            p.annotations[i].end = min(p.duration, max(p.annotations[i].start + 0.2, p.annotations[i].end))
+        }
+    }
+
+    func deleteAnnotation(_ id: UUID) {
+        mutate { $0.annotations.removeAll { $0.id == id } }
+    }
+
+    func duplicateAnnotation(_ id: UUID) {
+        guard var a = project.annotations.first(where: { $0.id == id }) else { return }
+        a.id = UUID()
+        for key in [\Annotation.x, \Annotation.y, \Annotation.tailX, \Annotation.tailY] { a[keyPath: key] += 0.03 }
+        mutate { $0.annotations.append(a) }
+        selection = .annotation(a.id)
+    }
+
+    /// Later ones are drawn over earlier ones.
+    func bringAnnotationToFront(_ id: UUID) {
+        mutate { p in
+            guard let i = p.annotations.firstIndex(where: { $0.id == id }) else { return }
+            p.annotations.append(p.annotations.remove(at: i))
+        }
+    }
+
+    func setAnnotation(_ id: UUID, followsRecording: Bool) {
+        let space = renderState.annotationSpace(at: sourceTimeAtPlayhead, canvas: previewCanvas)
+        updateAnnotation(id) { space.setFollows(followsRecording, &$0) }
+    }
+
+    /// Moves the playhead to where the annotation is fully shown, unless it already is.
+    /// Pauses on the mask when the playhead is outside it, so its box can be dragged.
+    func showMaskInPreview(_ id: UUID) {
+        guard let m = (liveProject ?? project).masks.first(where: { $0.id == id }) else { return }
+        let map = (liveProject ?? project).clipMap
+        let begin = map.outputTimeClamped(atSource: m.start), finish = map.outputTimeClamped(atSource: m.end)
+        if playhead >= begin - 0.001 && playhead <= finish + 0.001 { return }
+        pause()
+        seek(to: min(finish, begin + 0.02))
+    }
+
+    func showAnnotationInPreview(_ id: UUID) {
+        guard let a = (liveProject ?? project).annotations.first(where: { $0.id == id }) else { return }
+        let map = (liveProject ?? project).clipMap
+        let begin = map.outputTimeClamped(atSource: a.start), finish = map.outputTimeClamped(atSource: a.end)
+        // Past the entrance, before the fade-out.
+        let from = begin + a.entrance(length: finish - begin) + 0.02
+        if playhead >= from - 0.001 && playhead <= max(from, finish - 0.3) { return }
+        pause()
+        seek(to: from)
+    }
+
     // MARK: - Captions
 
     func generateCaptions() {
@@ -791,7 +934,12 @@ final class EditorModel: ObservableObject {
         let project = self.project, folder = self.folder
         Task {
             do {
-                let captions = try await Transcriber.transcribe(project: project, folder: folder)
+                let captions = try await Transcriber.transcribe(project: project, folder: folder) { done in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.busyMessage != nil else { return }
+                        self.busyMessage = "Transcribing audio on this Mac… \(Int(done * 100))%"
+                    }
+                }
                 busyMessage = nil
                 if captions.isEmpty {
                     errorMessage = "No speech was recognised."

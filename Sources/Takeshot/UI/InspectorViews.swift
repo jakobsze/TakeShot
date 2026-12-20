@@ -7,7 +7,7 @@ enum InspectorTab: String, CaseIterable {
 
     var icon: String {
         switch self {
-        case .selection: return "cursorarrow.click.2"
+        case .selection: return "hand.tap"
         case .background: return "photo"
         case .frame: return "macwindow"
         case .cursor: return "cursorarrow"
@@ -34,24 +34,75 @@ enum InspectorTab: String, CaseIterable {
     }
 }
 
+/// The inspector's tabs: a dark rounded bar with a hairline edge and thin outline icons, in both
+/// appearances. Drawn rather than a segmented control, which brings its own fill and dividers.
+private struct InspectorTabBar: View {
+    @Binding var tab: InspectorTab
+    @State private var hovered: InspectorTab?
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(InspectorTab.allCases, id: \.self) { t in
+                let selected = t == tab
+                Button { tab = t } label: {
+                    icon(t)
+                        .foregroundStyle(selected ? Theme.onAccent : Color.white.opacity(hovered == t ? 1 : 0.88))
+                        .frame(width: 34, height: 28)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(selected ? Theme.selectedTab : Color.white.opacity(hovered == t ? 0.07 : 0)))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { inside in
+                    if inside { hovered = t } else if hovered == t { hovered = nil }
+                }
+                .tip(t.title)
+                .accessibilityLabel(t.title)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(.horizontal, 2)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(white: 0.07)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Inspector")
+    }
+
+    @ViewBuilder
+    private func icon(_ t: InspectorTab) -> some View {
+        if t == .cursor && !IconSet.tabler {
+            // The system's pointer symbol is solid; this one is an outline like the others.
+            PointerOutline().stroke(style: StrokeStyle(lineWidth: 1.2, lineCap: .round, lineJoin: .round))
+                .frame(width: 12.5, height: 12.5)
+        } else {
+            symbolImage(t.icon, size: 16).font(.system(size: 13, weight: .regular))
+        }
+    }
+}
+
+private struct PointerOutline: Shape {
+    func path(in r: CGRect) -> Path {
+        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: r.minX + x * r.width, y: r.minY + y * r.height) }
+        let corners = [p(0, 0), p(1, 0.36), p(0.55, 0.55), p(0.36, 1)]
+        var path = Path()
+        path.move(to: p(0.18, 0.5))
+        for i in corners.indices { path.addArc(tangent1End: corners[i], tangent2End: corners[(i + 1) % 4], radius: r.width * 0.07) }
+        path.closeSubpath()
+        return path
+    }
+}
+
 struct InspectorPanel: View {
     @ObservedObject var model: EditorModel
     @Binding var tab: InspectorTab
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("Inspector", selection: $tab) {
-                ForEach(InspectorTab.allCases, id: \.self) { t in
-                    Image(systemName: t.icon)
-                        .help(t.title)
-                        .accessibilityLabel(t.title)
-                        .tag(t)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            InspectorTabBar(tab: $tab)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
             Text(tab.title)
                 .font(.headline)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -70,6 +121,7 @@ struct InspectorPanel: View {
                 }
             }
             .formStyle(.grouped)
+            .panelForm()
             .environment(\.sliderEditing) { editing in
                 if editing {
                     model.setLiveEditing(true)
@@ -80,7 +132,7 @@ struct InspectorPanel: View {
                 }
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Theme.panel)
     }
 }
 
@@ -90,7 +142,7 @@ private struct Group2<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
-        Section(title) { content }
+        if Theme.isGraphite { FoldingSection(title: title) { content } } else { Section(title) { content } }
     }
 }
 
@@ -126,13 +178,13 @@ private struct BackgroundInspector: View {
                        endPoint: UnitPoint(x: 0.5 + cos(g.angle * .pi / 180) / 2, y: 0.5 + sin(g.angle * .pi / 180) / 2))
             .frame(height: 40)
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(selected ? Color.accentColor : .clear, lineWidth: 2.5))
+            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(selected ? Theme.accent : .clear, lineWidth: 2.5))
             .onTapGesture { model.updateStyle { $0.gradient = g } }
     }
 
     private func colorSwatch(_ hex: String, selected: Bool) -> some View {
         RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color(hex: hex)).frame(height: 24)
-            .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).stroke(selected ? Color.accentColor : Color.gray.opacity(0.3), lineWidth: selected ? 2.5 : 1))
+            .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).stroke(selected ? Theme.accent : Color.gray.opacity(0.3), lineWidth: selected ? 2.5 : 1))
             .onTapGesture { model.updateStyle { $0.backgroundColorHex = hex } }
     }
 
@@ -249,6 +301,53 @@ private struct FrameInspector: View {
     @State private var frame: CGImage?
     /// "Lock ratio" in the crop group: every drag and W/H edit keeps the crop's current shape.
     @AppStorage("cropLockRatio") private var lockRatio = false
+    /// The crop box's in-progress rect while a side or corner is dragged (nil otherwise).
+    @State private var liveCrop: CGRect?
+    /// The crop being typed in the X/Y/W/H fields, drawn on the box before it is applied.
+    @State private var typedCrop: CGRect?
+    /// Frames the user loaded.
+    @State private var myFrames = CustomFrameStore.names()
+
+    private enum DeviceChoice: Hashable { case builtIn(DeviceFrame), mine(String) }
+    private var deviceChoice: Binding<DeviceChoice> {
+        Binding(get: {
+            let s = model.project.style
+            return s.deviceFrame == .custom ? .mine(s.customFrameName) : .builtIn(s.deviceFrame)
+        }, set: { choice in
+            model.updateStyle {
+                switch choice {
+                case .builtIn(let d): $0.deviceFrame = d
+                case .mine(let name): $0.deviceFrame = .custom; $0.customFrameName = name
+                }
+            }
+        })
+    }
+
+    private func loadFrame() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png]
+        panel.message = "Choose a PNG of a device with a see-through screen."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let name = try CustomFrameStore.add(url)
+            myFrames = CustomFrameStore.names()
+            deviceChoice.wrappedValue = .mine(name)
+        } catch { NSAlert(error: error).runModal() }
+    }
+
+    private func removeFrame(_ name: String) {
+        let alert = NSAlert()
+        alert.messageText = "Remove “\(name)”?"
+        alert.informativeText = "The frame moves to the Trash. Other projects that use it will show no frame."
+        alert.addButton(withTitle: "Remove")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        do {
+            try CustomFrameStore.remove(name)
+            myFrames = CustomFrameStore.names()
+            deviceChoice.wrappedValue = .builtIn(.none)
+        } catch { NSAlert(error: error).runModal() }
+    }
 
     var body: some View {
         let style = model.project.style
@@ -262,12 +361,39 @@ private struct FrameInspector: View {
                 Picker("Aspect ratio", selection: styleBinding(model, \.aspectRatio)) {
                     ForEach(AspectRatioOption.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
+                if style.aspectRatio == .custom {
+                    CustomSizeFields(model: model)
+                }
             }
             Group2(title: "Device") {
-                Picker("Device frame", selection: styleBinding(model, \.deviceFrame)) {
-                    ForEach(DeviceFrame.allCases, id: \.self) { Text($0.label).tag($0) }
+                Picker("Device frame", selection: deviceChoice) {
+                    Text(DeviceFrame.none.label).tag(DeviceChoice.builtIn(.none))
+                    // No longer offered, but shown while a project still uses it.
+                    if style.deviceFrame != .none, style.deviceFrame != .custom {
+                        Text(style.deviceFrame.label).tag(DeviceChoice.builtIn(style.deviceFrame))
+                    }
+                    if !myFrames.isEmpty || style.deviceFrame == .custom { Divider() }
+                    ForEach(myFrames, id: \.self) { Text($0).tag(DeviceChoice.mine($0)) }
+                    if style.deviceFrame == .custom, !myFrames.contains(style.customFrameName) {
+                        Text("\(style.customFrameName) (missing)").tag(DeviceChoice.mine(style.customFrameName))
+                    }
                 }
-                if style.deviceFrame != .none {
+                HStack {
+                    Button("Load my own frame…") { loadFrame() }
+                        .help("Use a PNG of a device with a see-through screen")
+                    Spacer()
+                    if style.deviceFrame == .custom, myFrames.contains(style.customFrameName) {
+                        Button { removeFrame(style.customFrameName) } label: { symbolImage("trash") }
+                            .buttonStyle(.borderless)
+                            .tip("Remove this frame from Takeshot")
+                    }
+                }
+                if style.deviceFrame == .custom, !myFrames.contains(style.customFrameName) {
+                    Text("This frame isn't on this Mac, so the video is shown without it. Load it again or choose another.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                // The laptop, phone and tablet are artwork in their own colours.
+                if style.deviceFrame == .display {
                     ColorPicker("Device color", selection: styleColorBinding(model, \.deviceColorHex))
                 }
             }
@@ -284,10 +410,13 @@ private struct FrameInspector: View {
             }
             Group2(title: "Crop recording") {
                 RectEditorView(image: frame, aspect: aspect, rect: Binding(
-                    get: { style.cropRect },
+                    get: { typedCrop ?? style.cropRect },
                     set: { r in model.updateStyle("crop") { $0.cropRect = r } }
-                ), commitWhileDragging: false, lockAspect: lockRatio)
-                CropPixelFields(rect: style.cropRect, size: model.renderState.recordingSize, lockRatio: lockRatio) { r in
+                ), commitWhileDragging: false, lockAspect: lockRatio, onDraft: { liveCrop = $0 })
+                // While a side or corner is dragged the numbers follow the box live.
+                // Typing (or ↑/↓) in them moves the box at once; the video is rebuilt when the number is applied.
+                CropPixelFields(rect: liveCrop ?? style.cropRect, size: model.renderState.recordingSize, lockRatio: lockRatio,
+                                onDraft: { typedCrop = $0 }) { r in
                     model.updateStyle("crop") { $0.cropRect = r }
                 }
                 HStack {
@@ -303,10 +432,10 @@ private struct FrameInspector: View {
                     }
                     .fixedSize()
                     Toggle(isOn: $lockRatio) {
-                        Label("Lock ratio", systemImage: lockRatio ? "lock.fill" : "lock.open")
+                        Label("Lock ratio", symbol: lockRatio ? "lock.fill" : "lock.open")
                     }
                     .toggleStyle(.button)
-                    .help("Keep the crop's shape while you drag a side or corner or type W/H")
+                    .tip("Keep the crop's shape while you drag a side or corner or type W/H")
                     Spacer()
                     Button("Reset crop") { model.updateStyle { $0.cropRect = CGRect(x: 0, y: 0, width: 1, height: 1) } }
                         .disabled(style.cropRect == CGRect(x: 0, y: 0, width: 1, height: 1))
@@ -355,9 +484,9 @@ private struct CursorInspector: View {
                             Text("\(formatTime(model.renderState.clipMap.outputTimeClamped(atSource: range.start), tenths: true)) – \(formatTime(model.renderState.clipMap.outputTimeClamped(atSource: range.end), tenths: true))")
                                 .font(.callout.monospacedDigit())
                             Spacer()
-                            Button { model.deleteCursorSize(range.id) } label: { Image(systemName: "minus.circle") }
+                            Button { model.deleteCursorSize(range.id) } label: { symbolImage("minus.circle") }
                                 .buttonStyle(.borderless)
-                                .help("Remove this size change")
+                                .tip("Remove this size change")
                         }
                         LabeledSlider(label: "Size", value: Binding(get: { range.scale }, set: { v in model.updateCursorSize(range.id) { $0.scale = v } }),
                                       range: 0.3...4, format: "%.1fx")
@@ -464,7 +593,7 @@ private struct CameraInspector: View {
                     Toggle("Show camera", isOn: Binding(get: { !style.hideCamera }, set: { v in model.updateStyle { $0.hideCamera = !v } }))
                 } footer: {
                     if style.hideCamera {
-                        Label("The camera is hidden, so the settings below have no effect until you show it again.", systemImage: "eye.slash")
+                        Label("The camera is hidden, so the settings below have no effect until you show it again.", symbol: "eye.slash")
                             .font(.callout)
                             .foregroundStyle(.orange)
                     }
@@ -474,13 +603,14 @@ private struct CameraInspector: View {
                         get: { style.cameraCorner },
                         set: { v in model.updateStyle { $0.cameraCorner = v } }
                     )) {
-                        Image(systemName: "arrow.up.left").help("Top left").tag(CameraCorner.topLeft)
-                        Image(systemName: "arrow.up.right").help("Top right").tag(CameraCorner.topRight)
-                        Image(systemName: "arrow.down.left").help("Bottom left").tag(CameraCorner.bottomLeft)
-                        Image(systemName: "arrow.down.right").help("Bottom right").tag(CameraCorner.bottomRight)
+                        symbolImage("arrow.up.left").help("Top left").tag(CameraCorner.topLeft)
+                        symbolImage("arrow.up.right").help("Top right").tag(CameraCorner.topRight)
+                        symbolImage("arrow.down.left").help("Bottom left").tag(CameraCorner.bottomLeft)
+                        symbolImage("arrow.down.right").help("Bottom right").tag(CameraCorner.bottomRight)
                         Text("Custom").tag(CameraCorner.custom)
                     }
                     .pickerStyle(.segmented)
+                    .tip("Corner the camera sits in, or Custom to place it yourself")
                     if style.cameraCorner == .custom {
                         LabeledSlider(label: "Horizontal", value: styleBinding(model, \.cameraCustomX), range: 0...1)
                         LabeledSlider(label: "Vertical", value: styleBinding(model, \.cameraCustomY), range: 0...1)
@@ -571,8 +701,9 @@ private struct AudioInspector: View {
                         }
                     }
                     if style.backgroundMusicPath != nil {
-                        Button { model.updateStyle { $0.backgroundMusicPath = nil } } label: { Image(systemName: "xmark.circle.fill") }
+                        Button { model.updateStyle { $0.backgroundMusicPath = nil } } label: { symbolImage("xmark.circle.fill") }
                             .buttonStyle(.borderless)
+                            .tip("Remove the music")
                     }
                 }
                 if style.backgroundMusicPath != nil {
@@ -611,6 +742,48 @@ private struct AudioInspector: View {
 
 // MARK: - Captions & keystrokes
 
+/// The speech model's download, and the spoken language once it is there.
+private struct WhisperControls: View {
+    @ObservedObject private var whisper = WhisperModel.shared
+    @AppStorage("captionLanguage") private var language = "auto"
+
+    var body: some View {
+        if let progress = whisper.progress {
+            HStack {
+                ProgressView(value: progress) { Text("Downloading the speech model… \(Int(progress * 100))%").font(.caption) }
+                Button("Cancel") { whisper.cancel() }
+            }
+        } else if whisper.installed {
+            HStack {
+                Picker("Spoken language", selection: $language) {
+                    Text("Detect automatically").tag("auto")
+                    Divider()
+                    ForEach(WhisperTranscriber.languages, id: \.code) { Text($0.name).tag($0.code) }
+                }
+                Button { confirmRemove() } label: { symbolImage("trash") }
+                    .buttonStyle(.borderless)
+                    .tip("Remove the downloaded speech model (264 MB)")
+            }
+            Text("Made with the Whisper speech model. Your audio stays on this Mac.").font(.caption).foregroundStyle(.secondary)
+        } else {
+            Button("Get better captions (264 MB download)") { whisper.download() }
+                .help("Downloads the Whisper speech model once. It knows 99 languages and works offline.")
+            Text("Until then captions use Apple's speech recognition. With the model, they are made on this Mac in 99 languages and work offline.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        if let error = whisper.error { Text(error).font(.caption).foregroundStyle(.red) }
+    }
+
+    private func confirmRemove() {
+        let alert = NSAlert()
+        alert.messageText = "Remove the speech model?"
+        alert.informativeText = "This frees 264 MB. Captions you already made stay. New ones use Apple's speech recognition until you download the model again."
+        alert.addButton(withTitle: "Remove")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn { whisper.remove() }
+    }
+}
+
 private struct CaptionsInspector: View {
     @ObservedObject var model: EditorModel
     @State private var showTranscript = false
@@ -631,7 +804,7 @@ private struct CaptionsInspector: View {
                     }
                 }
                 HStack {
-                    Button { model.addCaption() } label: { Label("Add caption", systemImage: "plus") }
+                    Button { model.addCaption() } label: { Label("Add caption", symbol: "plus") }
                         .help("Adds a caption at the playhead; type its text below and drag its edges on the timeline")
                     Button("Import SRT/VTT…") { importCaptionFile() }
                 }
@@ -641,7 +814,7 @@ private struct CaptionsInspector: View {
                         Button("Save WebVTT…") { saveCaptionFile(.vtt) }
                     }
                 }
-                Text("Generate them with Apple's speech recognition on this Mac, or add and type your own.").font(.caption).foregroundStyle(.secondary)
+                WhisperControls()
                 ForEach(model.project.captions) { caption in
                     HStack(alignment: .top, spacing: 6) {
                         Text(formatTime(model.renderState.clipMap.outputTimeClamped(atSource: caption.start), tenths: false))
@@ -654,11 +827,12 @@ private struct CaptionsInspector: View {
                             .labelsHidden()
                             .multilineTextAlignment(.leading)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        Button { model.deleteCaption(caption.id) } label: { Image(systemName: "minus.circle") }
+                        Button { model.deleteCaption(caption.id) } label: { symbolImage("minus.circle") }
                             .buttonStyle(.borderless)
+                            .tip("Delete this caption")
                     }
                     .padding(4)
-                    .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(model.selection == .caption(caption.id) ? Color.accentColor.opacity(0.15) : .clear))
+                    .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(model.selection == .caption(caption.id) ? Theme.accent.opacity(0.15) : .clear))
                 }
             }
             // Needs word timings, which only generated captions have.
@@ -671,7 +845,7 @@ private struct CaptionsInspector: View {
             if !model.project.captions.isEmpty {
                 Group2(title: "Write with Apple Intelligence") {
                     ForEach(AIAssistant.Task.allCases) { task in
-                        Button { aiTask = task } label: { Label("\(task.label)…", systemImage: task.icon) }
+                        Button { aiTask = task } label: { Label("\(task.label)…", symbol: task.icon) }
                     }
                     Text(AIAssistant.unavailableReason ?? "Runs on this Mac from the transcript; nothing is uploaded.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -686,6 +860,14 @@ private struct CaptionsInspector: View {
                 if !model.events.contains(where: { $0.kind == .keyDown }) {
                     Text("No keystrokes were recorded (enable “Record keystrokes” in Settings).").font(.caption).foregroundStyle(.secondary)
                 }
+            }
+            Group2(title: "Text, arrows and images") {
+                HStack {
+                    Button("Text") { model.addText() }
+                    Button("Arrow") { model.addArrow() }
+                    Button("Image…") { model.chooseAnnotationImage() }
+                }
+                .controlSize(.small)
             }
             Group2(title: "Masks") {
                 Text("Blur, pixelate or spotlight part of the screen:").font(.callout).foregroundStyle(.secondary)
@@ -756,9 +938,9 @@ private struct BrandInspector: View {
                             Text(name).lineLimit(1)
                             Spacer()
                             Button("Apply") { model.applyBrand(name) }
-                            Button { BrandStore.delete(name: name); kits = BrandStore.names() } label: { Image(systemName: "trash") }
+                            Button { BrandStore.delete(name: name); kits = BrandStore.names() } label: { symbolImage("trash") }
                                 .buttonStyle(.borderless)
-                                .help("Delete this brand kit")
+                                .tip("Delete this brand kit")
                         }
                     }
                 }
@@ -777,8 +959,9 @@ private struct BrandInspector: View {
                         }
                     }
                     if style.logoPath != nil {
-                        Button { model.updateStyle { $0.logoPath = nil } } label: { Image(systemName: "xmark.circle.fill") }
+                        Button { model.updateStyle { $0.logoPath = nil } } label: { symbolImage("xmark.circle.fill") }
                             .buttonStyle(.borderless)
+                            .tip("Remove the logo")
                     }
                 }
                 if style.logoPath != nil {
@@ -820,16 +1003,48 @@ private struct BrandInspector: View {
 
 // MARK: - Selection
 
+/// The zoom level while its slider is dragged, for the target picker only. A plain reference held
+/// in `@State` so changing it redraws just the picker, not the whole inspector form (redrawing the
+/// form on every drag step made it flicker; see `EditorModel.setLiveEditing`).
+final class LiveZoomScale: ObservableObject {
+    @Published private(set) var id: UUID?
+    @Published private(set) var value: Double?
+    func update(id: UUID, value: Double) {
+        if self.id != id { self.id = id }
+        if self.value != value { self.value = value }
+    }
+    func value(for id: UUID) -> Double? { self.id == id ? value : nil }
+}
+
+/// The manual zoom target picker, sized by the live zoom level when the slider is being dragged.
+private struct ZoomTargetPicker: View {
+    @ObservedObject var live: LiveZoomScale
+    let zoomID: UUID
+    let scale: Double
+    let image: CGImage?
+    let aspect: CGFloat
+    @Binding var point: CGPoint
+    let onEditingBegan: () -> Void
+
+    var body: some View {
+        PointPickerView(image: image, aspect: aspect, point: $point,
+                        zoomScale: live.value(for: zoomID) ?? scale, onEditingBegan: onEditingBegan)
+            // Once the level is published, the project's value is the truth again (undo, other zooms).
+            .onChange(of: scale) { s in live.update(id: zoomID, value: s) }
+    }
+}
+
 private struct SelectionInspector: View {
     @ObservedObject var model: EditorModel
     @State private var frame: CGImage?
     @State private var frameTime: Double = -1
+    @State private var liveZoomScale = LiveZoomScale()
 
     var body: some View {
         Group {
             if model.multiSelection.count > 1 {
                 Section {
-                    Label("\(model.multiSelection.count) items selected", systemImage: "square.stack.3d.up")
+                    Label("\(model.multiSelection.count) items selected", symbol: "square.stack.3d.up")
                         .font(.headline)
                     Text("Drag one of them on the timeline to move the group (zooms, masks and layouts move together), or delete them all. Shift-click an item to add or remove it.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -850,8 +1065,15 @@ private struct SelectionInspector: View {
                     TextField("Caption", text: Binding(get: { caption.text }, set: { model.updateCaption(caption.id, text: $0) }), axis: .vertical)
                     Button("Delete caption", role: .destructive) { model.deleteCaption(caption.id) }
                 }
+            case .annotation(let id):
+                if let a = model.project.annotations.first(where: { $0.id == id }) {
+                    Section {
+                        AnnotationInspector(model: model, annotation: a)
+                        timeRangeFields(start: a.start, end: a.end) { s, e in model.updateAnnotation(id, coalesce: "times") { $0.start = s; $0.end = e } }
+                    }
+                }
             case nil:
-                Text("Select a segment, zoom, mask or layout on the timeline to edit it here.")
+                Text("Select a segment, zoom, text, mask or layout on the timeline to edit it here.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -889,7 +1111,13 @@ private struct SelectionInspector: View {
 
     private func zoomEditor(_ zoom: ZoomRange) -> some View {
         Section {
-            LabeledSlider(label: "Zoom level", value: Binding(get: { zoom.scale }, set: { v in model.updateZoom(zoom.id, coalesce: "scale") { $0.scale = v } }), range: 1.1...5, format: "%.1fx")
+            LabeledSlider(label: "Zoom level", value: Binding(get: { zoom.scale }, set: { v in
+                // The target picker below follows the level while the slider is dragged (the
+                // project is only published on release); the main preview shows this zoom.
+                liveZoomScale.update(id: zoom.id, value: v)
+                model.showZoomInPreview(zoom.id)
+                model.updateZoom(zoom.id, coalesce: "scale") { $0.scale = v }
+            }), range: 1.1...5, format: "%.1fx")
             LabeledSlider(label: "Zoom blur", value: Binding(
                 get: { zoom.zoomBlur ?? model.project.style.motionBlurZoom },
                 set: { v in model.updateZoom(zoom.id, coalesce: "zoomBlur") { $0.zoomBlur = v } }), range: 0...1)
@@ -912,10 +1140,10 @@ private struct SelectionInspector: View {
             .pickerStyle(.segmented)
             if zoom.mode == .manual {
                 Text("Drag to choose the zoom target:").font(.callout).foregroundStyle(.secondary)
-                PointPickerView(image: frame, aspect: aspect, point: Binding(
+                ZoomTargetPicker(live: liveZoomScale, zoomID: zoom.id, scale: zoom.scale, image: frame, aspect: aspect, point: Binding(
                     get: { zoom.target },
                     set: { p in model.updateZoom(zoom.id, coalesce: "target") { $0.targetX = p.x; $0.targetY = p.y } }
-                ), zoomScale: zoom.scale)
+                ), onEditingBegan: { model.showZoomInPreview(zoom.id) })
                 .onAppear { loadFrame(at: zoom.start) }
             }
             Toggle("Instant (no animation)", isOn: Binding(get: { zoom.instant }, set: { v in model.updateZoom(zoom.id) { $0.instant = v } }))
@@ -932,12 +1160,8 @@ private struct SelectionInspector: View {
             }
             .pickerStyle(.segmented)
             LabeledSlider(label: "Strength", value: Binding(get: { mask.intensity }, set: { v in model.updateMask(mask.id, coalesce: "int") { $0.intensity = v } }), range: 0...1)
-            Text("Drag the box to position it; drag the corner to resize:").font(.callout).foregroundStyle(.secondary)
-            RectEditorView(image: frame, aspect: aspect, rect: Binding(
-                get: { mask.rect },
-                set: { r in model.updateMask(mask.id, coalesce: "rect") { $0.rect = r } }
-            ), tint: .orange, dimOutside: false)
-            .onAppear { loadFrame(at: mask.start) }
+            Text("Drag it on the preview to move it, or a corner to resize it.").font(.caption).foregroundStyle(.secondary)
+                .onAppear { model.showMaskInPreview(mask.id) }
             timeRangeFields(start: mask.start, end: mask.end) { s, e in model.updateMask(mask.id, coalesce: "times") { $0.start = s; $0.end = e } }
             Button("Delete mask", role: .destructive) { model.deleteMask(mask.id) }
         }
@@ -986,6 +1210,8 @@ struct CropPixelFields: View {
     let size: CGSize
     /// Typing W changes H (and the other way round) so the shape stays.
     var lockRatio = false
+    /// The crop being typed (not applied yet), for the box above to show; nil when there is none.
+    var onDraft: ((CGRect?) -> Void)? = nil
     let onChange: (CGRect) -> Void
 
     static let ratios: [(title: String, value: CGFloat)] = [
@@ -1008,7 +1234,12 @@ struct CropPixelFields: View {
     }
 
     private func set(x: Int? = nil, y: Int? = nil, w: Int? = nil, h: Int? = nil) {
-        guard size.width > 0, size.height > 0 else { return }
+        if let r = rect(x: x, y: y, w: w, h: h) { onChange(r) }
+    }
+
+    /// The crop these numbers would make, clamped to the recording (as `set` would apply it).
+    private func rect(x: Int? = nil, y: Int? = nil, w: Int? = nil, h: Int? = nil) -> CGRect? {
+        guard size.width > 0, size.height > 0 else { return nil }
         let W = Int(size.width), H = Int(size.height), minPx = 16
         var nw = min(max(minPx, w ?? px.w), W), nh = min(max(minPx, h ?? px.h), H)
         if lockRatio, px.w > 0, px.h > 0 {
@@ -1021,30 +1252,30 @@ struct CropPixelFields: View {
         var nx = min(max(0, x ?? px.x), W - nw), ny = min(max(0, y ?? px.y), H - nh)
         nw = min(nw, W - nx); nh = min(nh, H - ny)
         nx = max(0, nx); ny = max(0, ny)
-        onChange(CGRect(x: CGFloat(nx) / size.width, y: CGFloat(ny) / size.height,
-                        width: CGFloat(nw) / size.width, height: CGFloat(nh) / size.height))
+        return CGRect(x: CGFloat(nx) / size.width, y: CGFloat(ny) / size.height,
+                      width: CGFloat(nw) / size.width, height: CGFloat(nh) / size.height)
     }
 
     var body: some View {
         Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
             GridRow {
-                field("X", px.x) { set(x: $0) }
-                field("Y", px.y) { set(y: $0) }
+                field("X", px.x, draft: { rect(x: $0) }) { set(x: $0) }
+                field("Y", px.y, draft: { rect(y: $0) }) { set(y: $0) }
             }
             GridRow {
-                field("W", px.w) { set(w: $0) }
-                field("H", px.h) { set(h: $0) }
+                field("W", px.w, draft: { rect(w: $0) }) { set(w: $0) }
+                field("H", px.h, draft: { rect(h: $0) }) { set(h: $0) }
             }
         }
         .font(.callout)
-        Text("Pixels of the recording (\(Int(size.width)) × \(Int(size.height)))")
+        Text("Pixels of the recording (\(String(Int(size.width))) × \(String(Int(size.height))))")
             .font(.caption).foregroundStyle(.secondary)
     }
 
-    private func field(_ label: String, _ value: Int, _ commit: @escaping (Int) -> Void) -> some View {
+    private func field(_ label: String, _ value: Int, draft: @escaping (Int) -> CGRect?, _ commit: @escaping (Int) -> Void) -> some View {
         HStack(spacing: 4) {
             Text(label).foregroundStyle(.secondary).frame(width: 14, alignment: .leading)
-            CropPixelField(label: label, value: value, commit: commit)
+            CropPixelField(label: label, value: value, onDraft: { n in onDraft?(n.flatMap(draft)) }, commit: commit)
             Text("px").foregroundStyle(.secondary)
         }
     }
@@ -1053,12 +1284,31 @@ struct CropPixelFields: View {
 /// One crop number. It is applied on Return or when the field loses focus, not on every
 /// keystroke: half-typed values ("1" on the way to "1920") briefly made a 16 px crop, and with
 /// "Lock ratio" on the rounding at that size turned the crop square.
-private struct CropPixelField: View {
+///
+/// While typing (and with ↑/↓, ⇧ for ×10) the number is reported to `onDraft` so a box next to it
+/// can follow live without rebuilding the video; nil means "no draft". Arrow presses are applied
+/// once they pause for a moment, so a burst of presses is one change and one undo step.
+struct CropPixelField: View {
     let label: String
     let value: Int
+    var onDraft: ((Int?) -> Void)? = nil
     let commit: (Int) -> Void
     @State private var text = ""
     @FocusState private var focused: Bool
+    @State private var pending = PendingCommit()
+
+    final class PendingCommit {
+        var work: DispatchWorkItem?
+        func schedule(after seconds: Double, _ action: @escaping () -> Void) {
+            work?.cancel()
+            let item = DispatchWorkItem(block: action)
+            work = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+        }
+        func cancel() { work?.cancel(); work = nil }
+    }
+
+    private var typed: Int? { Int(text.filter(\.isNumber)) }
 
     var body: some View {
         TextField(label, text: $text)
@@ -1068,13 +1318,63 @@ private struct CropPixelField: View {
             .frame(width: 70)
             .focused($focused)
             .onAppear { text = String(value) }
-            .onChange(of: value) { v in if !focused { text = String(v) } }
+            // Follows outside changes (dragging the crop box, Ratio presets) even while focused:
+            // typing only applies on Return or leaving the field, so it never moves `value` itself.
+            .onChange(of: value) { v in text = String(v) }
+            // A draft only while the text differs from the applied value: text set from outside
+            // (a drag, undo) equals the value and clears it.
+            .onChange(of: text) { _ in
+                guard focused else { return }
+                if let n = typed, n != value { onDraft?(n) } else { onDraft?(nil) }
+            }
             .onChange(of: focused) { f in if !f { apply() } }
             .onSubmit { apply() }
+            .arrowKeySteps(active: focused) { direction, flags in
+                let n = max(0, (typed ?? value) + direction * (flags.contains(.shift) ? 10 : 1))
+                text = String(n)
+                pending.schedule(after: 0.6) { apply() }
+            }
+            .help("Type a number and press Return, or use ↑/↓ (⇧ for 10)")
     }
 
     private func apply() {
-        let digits = text.filter(\.isNumber)
-        if let n = Int(digits), n != value { commit(n) } else { text = String(value) }
+        pending.cancel()
+        if let n = typed, n != value { commit(n) } else { text = String(value) }
+        onDraft?(nil)
+    }
+}
+
+
+/// Width and height of a custom output size, in pixels of the exported video.
+/// Each number is applied on Return or when its field loses focus.
+struct CustomSizeFields: View {
+    @ObservedObject var model: EditorModel
+
+    private func set(width: Int? = nil, height: Int? = nil) {
+        let range = StyleConfig.customSizeRange
+        model.updateStyle { s in
+            if let width { s.customWidth = min(max(width, range.lowerBound), range.upperBound) }
+            if let height { s.customHeight = min(max(height, range.lowerBound), range.upperBound) }
+            s.aspectRatio = .custom
+        }
+    }
+
+    var body: some View {
+        let style = model.project.style
+        HStack(spacing: 6) {
+            Text("W").foregroundStyle(.secondary)
+            CropPixelField(label: "Width", value: style.customWidth) { set(width: $0) }
+            Text("H").foregroundStyle(.secondary)
+            CropPixelField(label: "Height", value: style.customHeight) { set(height: $0) }
+            Text("px").foregroundStyle(.secondary)
+            Button {
+                set(width: style.customHeight, height: style.customWidth)
+            } label: { symbolImage("arrow.left.arrow.right") }
+            .buttonStyle(.borderless)
+            .tip("Swap width and height")
+        }
+        .font(.callout)
+        Text("The video is exported at exactly this size.")
+            .font(.caption).foregroundStyle(.secondary)
     }
 }

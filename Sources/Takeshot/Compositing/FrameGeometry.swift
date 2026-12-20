@@ -19,6 +19,11 @@ struct FrameGeometry {
     let cornerRadius: CGFloat
     /// Device drawn around the card (`DeviceChrome`).
     var device: DeviceFrame = .none
+    /// For a device with artwork (`DeviceArt`): the art and where the whole
+    /// device sits. The card is then the art's screen and the recording is
+    /// fitted inside it on black.
+    var deviceArt: DeviceArt?
+    var deviceRect: CGRect = .null
 
     init(style: StyleConfig, sourceSize: CGSize, canvas: CGSize, sideBySide: Bool = false) {
         self.canvas = canvas
@@ -37,14 +42,39 @@ struct FrameGeometry {
         // Room for a device frame: its bezel all round, plus a laptop's base or
         // a display's stand below.
         device = sideBySide ? .none : style.deviceFrame
+        let ar = sourceSize.height > 0 ? sourceSize.width / sourceSize.height : 16.0 / 9
+        let art = DeviceArt.spec(device, sourceAspect: ar, customName: style.customFrameName)
+        // A loaded frame that is gone (removed, or a project from another Mac): no frame.
+        if device == .custom, art == nil { device = .none }
+        deviceArt = art
         switch device {
-        case .none: break
-        case .phone: avail = avail.insetBy(dx: avail.width * 0.04, dy: avail.height * 0.04)
+        case _ where art != nil: break
+        case .none, .custom: break
+        case .phone, .tablet: avail = avail.insetBy(dx: avail.width * 0.04, dy: avail.height * 0.04)
         case .laptop, .display:
             avail = avail.insetBy(dx: avail.width * 0.07, dy: avail.height * 0.03)
             avail.size.height -= avail.height * (device == .laptop ? 0.06 : 0.16)
         }
         available = avail
+
+        if let art {
+            // The whole device, at its own proportions, fitted in the padded area.
+            let size = art.layoutSize
+            let fit = avail.insetBy(dx: avail.width * 0.02, dy: avail.height * 0.02)
+            let s = min(fit.width / size.width, fit.height / size.height)
+            let dr = CGRect(x: fit.midX - size.width * s / 2, y: fit.midY - size.height * s / 2,
+                            width: size.width * s, height: size.height * s)
+            deviceRect = dr
+            let sc = art.layoutScreen
+            card = CGRect(x: dr.minX + sc.minX * s, y: dr.minY + sc.minY * s, width: sc.width * s, height: sc.height * s)
+            // The recording fitted in the screen; black around it.
+            let cw = min(card.width, card.height * ar), ch = cw / ar
+            content = CGRect(x: card.midX - cw / 2, y: card.midY - ch / 2, width: cw, height: ch)
+            titleBarHeight = 0
+            border = 0
+            cornerRadius = art.screenRadius * s
+            return
+        }
 
         switch style.windowFrame {
         case .macLight, .macDark: titleBarHeight = 30 * unit
@@ -53,7 +83,6 @@ struct FrameGeometry {
         border = style.windowFrame == .glass ? 12 * unit : CGFloat(style.insetPadding) * unit
         var radius = CGFloat(style.cornerRadius) * unit
 
-        let ar = sourceSize.height > 0 ? sourceSize.width / sourceSize.height : 16.0 / 9
         let w = max(2, min(avail.width - 2 * border, (avail.height - 2 * border - titleBarHeight) * ar))
         let h = w / ar
         // A phone's screen has large rounded corners.
@@ -85,7 +114,12 @@ struct FrameGeometry {
 
     /// Output canvas size for a given export short side.
     static func canvasSize(style: StyleConfig, sourceSize: CGSize, shortSide: CGFloat) -> CGSize {
-        let ratio = style.aspectRatio.ratio ?? (sourceSize.height > 0 ? Double(sourceSize.width / sourceSize.height) : 16.0 / 9)
+        let ratio: Double
+        if style.aspectRatio == .custom {
+            ratio = Double(style.customWidth) / Double(max(1, style.customHeight))
+        } else {
+            ratio = style.aspectRatio.ratio ?? (sourceSize.height > 0 ? Double(sourceSize.width / sourceSize.height) : 16.0 / 9)
+        }
         var w: CGFloat
         var h: CGFloat
         if ratio >= 1 {
@@ -103,6 +137,15 @@ struct FrameGeometry {
             h *= s
         }
         return CGSize(width: CGFloat(Int(w / 2) * 2), height: CGFloat(Int(h / 2) * 2))
+    }
+
+    /// The size of an exported file: the custom size exactly (rounded up to even), otherwise
+    /// the aspect ratio at the chosen resolution.
+    static func exportCanvasSize(style: StyleConfig, sourceSize: CGSize, shortSide: CGFloat) -> CGSize {
+        guard style.aspectRatio == .custom else { return canvasSize(style: style, sourceSize: sourceSize, shortSide: shortSide) }
+        let range = StyleConfig.customSizeRange
+        func even(_ v: Int) -> CGFloat { let c = min(max(v, range.lowerBound), range.upperBound); return CGFloat(c + c % 2) }
+        return CGSize(width: even(style.customWidth), height: even(style.customHeight))
     }
 
     /// Maps a normalized recording-space point (top-left origin) to canvas
@@ -154,5 +197,7 @@ extension FrameGeometry {
         border = other.border * s
         cornerRadius = other.cornerRadius * s
         device = other.device
+        deviceArt = other.deviceArt
+        deviceRect = other.deviceRect.isNull ? .null : z(other.deviceRect)
     }
 }

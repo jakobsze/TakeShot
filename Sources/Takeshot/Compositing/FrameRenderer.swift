@@ -59,6 +59,11 @@ final class RenderState: @unchecked Sendable {
         FrameGeometry.canvasSize(style: project.style, sourceSize: croppedSourceSize, shortSide: shortSide)
     }
 
+    /// Size of the exported file (exact for a custom size).
+    func exportCanvasSize(shortSide: CGFloat) -> CGSize {
+        FrameGeometry.exportCanvasSize(style: project.style, sourceSize: croppedSourceSize, shortSide: shortSide)
+    }
+
     func geometry(canvas: CGSize, sideBySide: Bool = false) -> FrameGeometry {
         FrameGeometry(style: project.style, sourceSize: croppedSourceSize, canvas: canvas, sideBySide: sideBySide)
     }
@@ -101,7 +106,7 @@ final class RenderState: @unchecked Sendable {
 
 /// Composites one output frame with Core Image (GPU): background, the
 /// zoomed/panned recording in a rounded+shadowed card, cursor with click
-/// effects and motion blur, camera, masks, keystrokes and captions.
+/// effects and motion blur, camera, masks, annotations, keystrokes and captions.
 final class FrameRenderer: @unchecked Sendable {
     static let shared = FrameRenderer()
 
@@ -195,18 +200,42 @@ final class FrameRenderer: @unchecked Sendable {
 
         // Screen card
         if let screen, screenAlpha > 0.001 {
-            let card = renderCard(state: state, screen: screen, t: t, viewport: viewport, scale: contentScale,
+            var card = renderCard(state: state, screen: screen, t: t, viewport: viewport, scale: contentScale,
                                   blur: sceneZoom == nil ? blur : (0, 0),
                                   cardRect: cardRect, contentRect: contentRect, geo: geo, canvas: canvas, highQuality: highQuality)
-            // A device frame is drawn once at the unzoomed size and moved with the scene.
-            let device = side < 0.001 ? deviceLayer(normal, style: style, canvas: canvas)?.transformed(by: sceneTransform) : nil
-            let bezel = device == nil ? 0 : DeviceChrome.bezel(geo.device, card: flip(cardRect))
-            let shadow = shadowLayer(rect: flip(cardRect).insetBy(dx: -bezel, dy: -bezel), radius: geo.cornerRadius + bezel, style: style, unit: geo.unit)
-            output = applyAlpha(shadow, screenAlpha).composited(over: output)
-            if let device { output = applyAlpha(device, screenAlpha).composited(over: output) }
-            output = applyAlpha(card, screenAlpha).composited(over: output)
-            if device != nil, geo.device == .phone {
-                output = applyAlpha(DeviceChrome.phoneIsland(card: flip(cardRect)), screenAlpha).composited(over: output)
+            if side < 0.001, let layers = deviceArtLayers(normal, canvas: canvas) {
+                let art = layers.art.transformed(by: sceneTransform)
+                // Device artwork: drawn once at the unzoomed size and moved with the scene.
+                output = applyAlpha(shadowLayer(of: art, style: style, unit: geo.unit), screenAlpha).composited(over: output)
+                // Black just past the screen's edge, so no background shows in the
+                // anti-aliased seam between the screen and the bezel.
+                let seal: CIImage
+                if let screen = layers.screen?.transformed(by: sceneTransform) {
+                    // The user's own frame: cut to its screen's real shape.
+                    seal = screen
+                    card = card.applyingFilter("CIBlendWithAlphaMask", parameters: [
+                        kCIInputBackgroundImageKey: CIImage.empty(),
+                        kCIInputMaskImageKey: screen,
+                    ])
+                } else {
+                    let pad = max(1.5, 2 * geo.unit)
+                    seal = roundedRectMask(flip(cardRect).insetBy(dx: -pad, dy: -pad), radius: geo.cornerRadius + pad,
+                                           color: CIColor(red: 0, green: 0, blue: 0))
+                }
+                output = applyAlpha(seal, screenAlpha).composited(over: output)
+                output = applyAlpha(card, screenAlpha).composited(over: output)
+                output = applyAlpha(art, screenAlpha).composited(over: output)
+            } else {
+                // A device frame is drawn once at the unzoomed size and moved with the scene.
+                let device = side < 0.001 ? deviceLayer(normal, style: style, canvas: canvas)?.transformed(by: sceneTransform) : nil
+                let bezel = device == nil ? 0 : DeviceChrome.bezel(geo.device, card: flip(cardRect))
+                let shadow = shadowLayer(rect: flip(cardRect).insetBy(dx: -bezel, dy: -bezel), radius: geo.cornerRadius + bezel, style: style, unit: geo.unit)
+                output = applyAlpha(shadow, screenAlpha).composited(over: output)
+                if let device { output = applyAlpha(device, screenAlpha).composited(over: output) }
+                output = applyAlpha(card, screenAlpha).composited(over: output)
+                if device != nil, geo.device == .phone {
+                    output = applyAlpha(DeviceChrome.phoneIsland(card: flip(cardRect)), screenAlpha).composited(over: output)
+                }
             }
 
             // Cursor + click effects, mapped through the same viewport.
@@ -247,6 +276,9 @@ final class FrameRenderer: @unchecked Sendable {
                                      alpha: cameraAlpha).composited(over: output)
             }
         }
+
+        // Text, arrows and pictures
+        output = AnnotationRenderer.shared.draw(over: output, state: state, t: t, outputTime: outputTime, canvas: canvas, screenAlpha: screenAlpha)
 
         // Keystrokes
         var bottomOffset: CGFloat = 0.065 * H
@@ -299,6 +331,34 @@ final class FrameRenderer: @unchecked Sendable {
     private var deviceCache: [String: CGImage] = [:]
     private var logoCache: [String: CGImage] = [:]
     private var titleCardCache: [String: CGImage] = [:]
+
+    private var deviceArtCache: [String: (art: CGImage, screen: CGImage?)] = [:]
+
+    /// Device artwork for the unzoomed layout, in CI space. Goes over the screen.
+    /// `screen` is the screen's shape, only for the user's own frame.
+    private func deviceArtLayers(_ geo: FrameGeometry, canvas: CGSize) -> (art: CIImage, screen: CIImage?)? {
+        guard let art = geo.deviceArt, !geo.deviceRect.isNull else { return nil }
+        let r = geo.deviceRect
+        let rect = CGRect(x: r.minX, y: canvas.height - r.maxY, width: r.width, height: r.height)
+        let px = CGSize(width: rect.width.rounded(), height: rect.height.rounded())
+        let key = "\(art.file)|\(art.rotated)|\(Int(px.width))x\(Int(px.height))"
+        lock.lock()
+        var cached = deviceArtCache[key]
+        lock.unlock()
+        if cached == nil {
+            cached = art.rendered(pixelSize: px).map { ($0, art.renderedScreen(pixelSize: px)) }
+            lock.lock()
+            if deviceArtCache.count > 8 { deviceArtCache.removeAll() }
+            deviceArtCache[key] = cached
+            lock.unlock()
+        }
+        guard let cached else { return nil }
+        func place(_ i: CGImage) -> CIImage {
+            CIImage(cgImage: i).transformed(by: CGAffineTransform(scaleX: rect.width / CGFloat(i.width), y: rect.height / CGFloat(i.height))
+                .concatenating(CGAffineTransform(translationX: rect.minX, y: rect.minY)))
+        }
+        return (place(cached.art), cached.screen.map(place))
+    }
 
     /// The device frame for the unzoomed layout, in CI space.
     private func deviceLayer(_ geo: FrameGeometry, style: StyleConfig, canvas: CGSize) -> CIImage? {
@@ -486,6 +546,10 @@ final class FrameRenderer: @unchecked Sendable {
 
         let card = flip(cardRect)
         var layer = img
+        // A device's screen is black around a recording of a different shape.
+        if geo.deviceArt != nil {
+            layer = layer.composited(over: CIImage(color: CIColor(red: 0, green: 0, blue: 0)).cropped(to: card))
+        }
         if geo.border > 0 {
             let innerRadius = max(0, geo.cornerRadius - geo.border)
             layer = layer.applyingFilter("CIBlendWithMask", parameters: [
@@ -535,6 +599,23 @@ final class FrameRenderer: @unchecked Sendable {
         let dist = CGFloat(style.shadowDistance) * unit
         let offset = CGAffineTransform(translationX: CGFloat(cos(angle)) * dist, y: -CGFloat(sin(angle)) * dist)
         let shape = roundedRectMask(rect, radius: radius, color: CIColor(red: 0, green: 0, blue: 0, alpha: CGFloat(min(1, style.shadowIntensity))))
+        let sigma = max(0.5, style.shadowBlur * Double(unit) * 0.5)
+        return shape.transformed(by: offset).applyingGaussianBlur(sigma: sigma)
+    }
+
+    /// A drop shadow in the shape of an image (device artwork).
+    private func shadowLayer(of image: CIImage, style: StyleConfig, unit: CGFloat) -> CIImage {
+        guard style.shadowIntensity > 0.001 else { return CIImage.empty() }
+        let angle = style.shadowAngle * .pi / 180
+        let dist = CGFloat(style.shadowDistance) * unit
+        let offset = CGAffineTransform(translationX: CGFloat(cos(angle)) * dist, y: -CGFloat(sin(angle)) * dist)
+        let a = CGFloat(min(1, style.shadowIntensity))
+        let shape = image.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: a),
+        ])
         let sigma = max(0.5, style.shadowBlur * Double(unit) * 0.5)
         return shape.transformed(by: offset).applyingGaussianBlur(sigma: sigma)
     }

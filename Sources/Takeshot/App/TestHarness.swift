@@ -148,6 +148,9 @@ enum TestHarness {
             ("zoom.disabled", { $0.zoomRanges[$0.zoomRanges.count - 1].disabled = true }),
             ("zoom.instant", { $0.zoomRanges = [ZoomRange(start: d * 0.6, end: d * 0.8, scale: 2, instant: true)] }),
             ("zoom.springSlow", { $0.style.zoomSpring = SpringConfig.cameraPresets[0].1 }),
+            ("annotation.text", { $0.annotations = [Annotation(start: 0, end: d, kind: .text, text: "Hello")] }),
+            ("annotation.textLight", { $0.annotations = [Annotation(start: 0, end: d, kind: .text, text: "Hello", colorHex: "111111", background: .light)] }),
+            ("annotation.arrow", { $0.annotations = [Annotation(start: 0, end: d, kind: .arrow, followsRecording: true, colorHex: "FF0000", animation: .typewriter)] }),
             ("mask.blur", { $0.masks = [MaskRange(start: 0, end: d, kind: .blur, x: 0.2, y: 0.2, w: 0.6, h: 0.6, intensity: 1)] }),
             ("mask.pixelate", { $0.masks = [MaskRange(start: 0, end: d, kind: .pixelate, x: 0.2, y: 0.2, w: 0.6, h: 0.6, intensity: 1)] }),
             ("mask.spotlight", { $0.masks = [MaskRange(start: 0, end: d, kind: .highlight, x: 0.4, y: 0.4, w: 0.2, h: 0.2, intensity: 1)] }),
@@ -160,6 +163,7 @@ enum TestHarness {
             ("device.laptop", { $0.style.deviceFrame = .laptop }),
             ("device.display", { $0.style.deviceFrame = .display }),
             ("device.phone", { $0.style.deviceFrame = .phone }),
+            ("device.tablet", { $0.style.deviceFrame = .tablet }),
             ("brand.logo", { $0.style.logoPath = Wallpaper.all.first?.path; $0.style.logoSize = 0.3 }),
             ("brand.introCard", { $0.style.introTitle = "QA intro"; $0.style.introDuration = d * 0.5 }),
             ("brand.outroCard", { $0.style.outroTitle = "QA outro"; $0.style.outroDuration = 1 }),
@@ -367,7 +371,7 @@ enum TestHarness {
                 let secs = CACurrentMediaTime() - start
                 let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
                 sizes[name] = bytes
-                var expected = state.canvasSize(shortSide: CGFloat(s.resolution.shortSide))
+                var expected = state.exportCanvasSize(shortSide: CGFloat(s.resolution.shortSide))
                 var problems: [String] = []
                 var facts = ""
                 if s.format.isAnimatedImage {
@@ -550,6 +554,36 @@ enum TestHarness {
             model.updateMask(id) { $0.rect = CGRect(x: 0.9, y: 0.9, width: 0.5, height: 0.5) }
             let r = model.project.masks.first { $0.id == id }?.rect ?? .zero
             check("maskClamped", r.maxX <= 1.0001 && r.maxY <= 1.0001, "\(r)")
+        }
+        // Annotations: add, move, stick to the recording or the video, undo, delete.
+        model.seek(to: model.duration * 0.3)
+        let notesBefore = model.project.annotations.count
+        model.addText()
+        model.addArrow()
+        check("addAnnotations", model.project.annotations.count == notesBefore + 2)
+        if case .annotation(let id)? = model.selection, let arrow = model.project.annotations.last {
+            check("arrowSelected", arrow.id == id && arrow.kind == .arrow && arrow.followsRecording)
+            let canvas = CGSize(width: 1920, height: 1080), space = model.renderState.annotationSpace(at: arrow.start, canvas: canvas)
+            var switched = arrow
+            space.setFollows(false, &switched)
+            let p = space.point(arrow.x, arrow.y, follows: true, resting: true), q = space.point(switched.x, switched.y, follows: false)
+            space.setFollows(true, &switched)
+            check("annotationSwitchKeepsPlace", hypot(p.x - q.x, p.y - q.y) < 0.5 && abs(switched.x - arrow.x) < 0.001 && abs(switched.tailY - arrow.tailY) < 0.001, "\(p) \(q)")
+            model.updateAnnotation(id) { $0.start = -5; $0.end = 9999 }
+            let a = model.project.annotations.first { $0.id == id }
+            check("annotationClamped", a?.start == 0 && a?.end == model.project.duration)
+            model.bringAnnotationToFront(model.project.annotations[notesBefore].id)
+            check("annotationToFront", model.project.annotations.last?.kind == .text)
+            check("annotationLanes", Annotation.lanes(model.project.annotations).count >= 2)
+            model.selection = .annotation(id)
+            model.deleteSelected()
+            check("deleteAnnotation", !model.project.annotations.contains { $0.id == id })
+            model.undo()
+            check("undoDeleteAnnotation", model.project.annotations.contains { $0.id == id })
+            let data = try JSONEncoder().encode(model.project.annotations)
+            check("annotationRoundTrip", try JSONDecoder().decode([Annotation].self, from: data) == model.project.annotations)
+            let old = try JSONDecoder().decode(Annotation.self, from: Data(#"{"start":1,"end":2,"kind":"text","text":"A","animation":"unknown"}"#.utf8))
+            check("annotationLenient", old.text == "A" && old.animation == .fade)
         }
         if model.project.hasCameraVideo {
             let layoutsBefore = model.project.layouts.count
