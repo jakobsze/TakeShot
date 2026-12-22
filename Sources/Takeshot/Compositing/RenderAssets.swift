@@ -279,55 +279,121 @@ enum RenderAssets {
         return ctx.makeImage()
     }
 
-    /// A full-frame title card: optional logo, a title and a subtitle, centred.
-    static func titleCard(size: CGSize, title: String, subtitle: String, backgroundHex: String, textHex: String, logo: CGImage?) -> CGImage? {
+    /// Where each part of a title card goes, in canvas pixels with y from the top. Parts without
+    /// a saved placement are stacked in the centre (logo, title, subtitle), as before placements
+    /// existed. Used to draw the card and to put the editing boxes on the preview.
+    struct TitleCardLayout {
+        var logo: CGRect?
+        var title: CGRect?
+        var subtitle: CGRect?
+        /// Font size of the title and subtitle, in pixels.
+        var titleSize: CGFloat = 0
+        var subtitleSize: CGFloat = 0
+        func rect(_ part: TitleCardPart) -> CGRect? {
+            switch part {
+            case .logo: return logo
+            case .title: return title
+            case .subtitle: return subtitle
+            }
+        }
+    }
+
+    static func titleCardText(_ text: String, size: CGFloat, weight: NSFont.Weight, family: String, textHex: String, alpha: CGFloat) -> NSAttributedString {
+        let (r, g, b) = hexComponents(textHex)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        return NSAttributedString(string: text, attributes: [
+            .font: BrandFont.font(family: family, size: size, weight: weight),
+            .foregroundColor: NSColor(srgbRed: r, green: g, blue: b, alpha: alpha),
+            .paragraphStyle: paragraph,
+        ])
+    }
+
+    static func titleCardLayout(size: CGSize, title: String, subtitle: String, style: StyleConfig, logo: CGImage?) -> TitleCardLayout {
+        let w = size.width, h = size.height
+        let unit = min(w, h) / 1080
+        var layout = TitleCardLayout()
+        func textSize(_ text: String, _ fontSize: CGFloat, _ weight: NSFont.Weight) -> CGSize? {
+            guard !text.isEmpty else { return nil }
+            let setter = CTFramesetterCreateWithAttributedString(titleCardText(text, size: fontSize, weight: weight, family: style.brandFontName,
+                                                                               textHex: style.titleCardTextHex, alpha: 1))
+            let maxW = w * 0.9
+            let fit = CTFramesetterSuggestFrameSizeWithConstraints(setter, CFRange(), nil, CGSize(width: maxW, height: .greatestFiniteMagnitude), nil)
+            return CGSize(width: min(maxW, ceil(fit.width) + 2), height: ceil(fit.height))
+        }
+        let ts = CGFloat(style.titleCardTitlePlacement?.scale ?? 1), ss = CGFloat(style.titleCardSubtitlePlacement?.scale ?? 1)
+        let ls = CGFloat(style.titleCardLogoPlacement?.scale ?? 1)
+        layout.titleSize = 72 * unit * ts
+        layout.subtitleSize = 36 * unit * ss
+        let titleSz = textSize(title, layout.titleSize, .bold)
+        let subtitleSz = textSize(subtitle, layout.subtitleSize, .medium)
+        var logoSz: CGSize?
+        if let logo {
+            let aspect = CGFloat(logo.height) / CGFloat(max(1, logo.width))
+            let lw = min(260 * unit / max(0.01, aspect), w * 0.4) * ls
+            logoSz = CGSize(width: lw, height: lw * aspect)
+        }
+        // Centred stack of the parts that have no placement of their own.
+        let gap = 28 * unit
+        let stacked: [(TitleCardPart, CGSize)] = [(.logo, logoSz), (.title, titleSz), (.subtitle, subtitleSz)]
+            .compactMap { part, sz in sz.map { (part, $0) } }
+            .filter { style.cardPlacement($0.0) == nil }
+        let total = stacked.map(\.1.height).reduce(0, +) + gap * CGFloat(max(0, stacked.count - 1))
+        var top = (h - total) / 2
+        var rects: [TitleCardPart: CGRect] = [:]
+        for (part, sz) in stacked {
+            rects[part] = CGRect(x: (w - sz.width) / 2, y: top, width: sz.width, height: sz.height)
+            top += sz.height + gap
+        }
+        for (part, sz) in [(TitleCardPart.logo, logoSz), (.title, titleSz), (.subtitle, subtitleSz)] {
+            guard let sz, let p = style.cardPlacement(part) else { continue }
+            rects[part] = CGRect(x: CGFloat(p.x) * w - sz.width / 2, y: CGFloat(p.y) * h - sz.height / 2, width: sz.width, height: sz.height)
+        }
+        layout.logo = rects[.logo]
+        layout.title = rects[.title]
+        layout.subtitle = rects[.subtitle]
+        return layout
+    }
+
+    /// A full-frame title card: background (colour or image; none when `clear`, for a video
+    /// background drawn underneath), then the logo, title and subtitle where the layout puts them.
+    static func titleCard(size: CGSize, title: String, subtitle: String, style: StyleConfig, logo: CGImage?,
+                          backgroundImage: CGImage?, clear: Bool) -> CGImage? {
         let w = Int(size.width), h = Int(size.height)
         guard w > 0, h > 0,
               let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        ctx.setFillColor(CGColor.fromHex(backgroundHex))
-        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-        let unit = min(size.width, size.height) / 1080
-        let (r, g, b) = hexComponents(textHex)
-        let textColor = NSColor(srgbRed: r, green: g, blue: b, alpha: 1)
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = .center
-        func frame(_ text: String, size: CGFloat, weight: NSFont.Weight, alpha: CGFloat) -> (CTFrame, CGSize)? {
-            guard !text.isEmpty else { return nil }
-            let attributed = NSAttributedString(string: text, attributes: [
-                .font: NSFont.systemFont(ofSize: size, weight: weight),
-                .foregroundColor: textColor.withAlphaComponent(alpha),
-                .paragraphStyle: paragraph,
-            ])
-            let setter = CTFramesetterCreateWithAttributedString(attributed)
-            let maxW = CGFloat(w) * 0.8
-            let fit = CTFramesetterSuggestFrameSizeWithConstraints(setter, CFRange(), nil, CGSize(width: maxW, height: .greatestFiniteMagnitude), nil)
-            let rect = CGRect(x: (CGFloat(w) - maxW) / 2, y: 0, width: maxW, height: ceil(fit.height))
-            return (CTFramesetterCreateFrame(setter, CFRange(), CGPath(rect: rect, transform: nil), nil), CGSize(width: maxW, height: ceil(fit.height)))
+        let H = CGFloat(h)
+        if !clear {
+            ctx.setFillColor(CGColor.fromHex(style.titleCardColorHex))
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            if let bg = backgroundImage {
+                ctx.interpolationQuality = .high
+                ctx.draw(bg, in: aspectFill(CGSize(width: bg.width, height: bg.height), in: CGRect(x: 0, y: 0, width: w, height: h)))
+            }
         }
-        let titleFrame = frame(title, size: 72 * unit, weight: .bold, alpha: 1)
-        let subtitleFrame = frame(subtitle, size: 36 * unit, weight: .medium, alpha: 0.75)
-        var logoSize = CGSize.zero
-        if let logo {
-            let lw = min(CGFloat(logo.width), 260 * unit * CGFloat(logo.width) / CGFloat(max(1, logo.height)), CGFloat(w) * 0.4)
-            logoSize = CGSize(width: lw, height: lw * CGFloat(logo.height) / CGFloat(max(1, logo.width)))
+        let layout = titleCardLayout(size: size, title: title, subtitle: subtitle, style: style, logo: logo)
+        func flipped(_ r: CGRect) -> CGRect { CGRect(x: r.minX, y: H - r.maxY, width: r.width, height: r.height) }
+        if let logo, let r = layout.logo {
+            ctx.interpolationQuality = .high
+            ctx.draw(logo, in: flipped(r))
         }
-        let gap = 28 * unit
-        let parts: [CGFloat] = [logoSize.height, titleFrame?.1.height ?? 0, subtitleFrame?.1.height ?? 0].filter { $0 > 0 }
-        let total = parts.reduce(0, +) + gap * CGFloat(max(0, parts.count - 1))
-        var top = (CGFloat(h) + total) / 2 // y-up: draw from the top down
-        if let logo, logoSize.height > 0 {
-            ctx.draw(logo, in: CGRect(x: (CGFloat(w) - logoSize.width) / 2, y: top - logoSize.height, width: logoSize.width, height: logoSize.height))
-            top -= logoSize.height + gap
-        }
-        for item in [titleFrame, subtitleFrame] {
-            guard let (f, sz) = item else { continue }
-            ctx.saveGState()
-            ctx.translateBy(x: 0, y: top - sz.height)
-            CTFrameDraw(f, ctx)
-            ctx.restoreGState()
-            top -= sz.height + gap
+        for (text, rect, fontSize, weight, alpha) in [(title, layout.title, layout.titleSize, NSFont.Weight.bold, CGFloat(1)),
+                                                      (subtitle, layout.subtitle, layout.subtitleSize, .medium, 0.75)] {
+            guard !text.isEmpty, let rect else { continue }
+            let setter = CTFramesetterCreateWithAttributedString(titleCardText(text, size: fontSize, weight: weight, family: style.brandFontName,
+                                                                               textHex: style.titleCardTextHex, alpha: alpha))
+            // A little taller than measured, so the last line is never dropped.
+            let r = flipped(rect).insetBy(dx: -1, dy: -2)
+            CTFrameDraw(CTFramesetterCreateFrame(setter, CFRange(), CGPath(rect: r, transform: nil), nil), ctx)
         }
         return ctx.makeImage()
+    }
+
+    static func aspectFill(_ content: CGSize, in rect: CGRect) -> CGRect {
+        guard content.width > 0, content.height > 0 else { return rect }
+        let s = max(rect.width / content.width, rect.height / content.height)
+        let sz = CGSize(width: content.width * s, height: content.height * s)
+        return CGRect(x: rect.midX - sz.width / 2, y: rect.midY - sz.height / 2, width: sz.width, height: sz.height)
     }
 }

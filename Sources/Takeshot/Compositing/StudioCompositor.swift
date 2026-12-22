@@ -40,18 +40,22 @@ final class StudioInstruction: NSObject, AVVideoCompositionInstructionProtocol {
     let cameraTrackID: CMPersistentTrackID?
     /// Looping background video, when the background is a video.
     let backgroundTrackID: CMPersistentTrackID?
+    /// Video behind the title cards, when they have a video background.
+    let cardTrackID: CMPersistentTrackID?
     let box: RenderStateBox
 
     init(timeRange: CMTimeRange, screenTrackID: CMPersistentTrackID, cameraTrackID: CMPersistentTrackID?,
-         backgroundTrackID: CMPersistentTrackID? = nil, box: RenderStateBox) {
+         backgroundTrackID: CMPersistentTrackID? = nil, cardTrackID: CMPersistentTrackID? = nil, box: RenderStateBox) {
         self.timeRange = timeRange
         self.screenTrackID = screenTrackID
         self.cameraTrackID = cameraTrackID
         self.backgroundTrackID = backgroundTrackID
+        self.cardTrackID = cardTrackID
         self.box = box
         var ids = [NSNumber(value: screenTrackID)]
         if let cameraTrackID { ids.append(NSNumber(value: cameraTrackID)) }
         if let backgroundTrackID { ids.append(NSNumber(value: backgroundTrackID)) }
+        if let cardTrackID { ids.append(NSNumber(value: cardTrackID)) }
         self.requiredSourceTrackIDs = ids
     }
 }
@@ -153,8 +157,9 @@ final class StudioCompositor: NSObject, AVVideoCompositing {
         let size = request.renderContext.size
         let t = CMTimeGetSeconds(request.compositionTime)
         let backgroundFrame = instruction.backgroundTrackID.flatMap { request.sourceFrame(byTrackID: $0) }.map { CIImage(cvPixelBuffer: $0) }
+        let cardFrame = instruction.cardTrackID.flatMap { request.sourceFrame(byTrackID: $0) }.map { CIImage(cvPixelBuffer: $0) }
         let image = FrameRenderer.shared.render(state: state, outputTime: t, screen: screen, camera: camera, cameraMask: cameraMask,
-                                                backgroundFrame: backgroundFrame,
+                                                backgroundFrame: backgroundFrame, cardFrame: cardFrame,
                                                 cameraFocus: state.project.style.cameraAutoFrame ? faceCenter : nil,
                                                 canvas: size, highQuality: instruction.box.highQuality,
                                                 transparent: instruction.box.transparent)
@@ -253,8 +258,29 @@ enum CompositionBuilder {
             }
         }
         let allTracks = [compScreen, compSystem, compCamera, compMic]
+        // Holds one frame of `source` (near `s`) over `length` seconds of output from `out`.
+        func hold(_ source: AVAssetTrack?, into track: AVMutableCompositionTrack?, frameAt s: Double, limit: ClosedRange<Double>, at out: Double, for length: Double) {
+            guard let source, let track, length > 0.001, limit.upperBound - limit.lowerBound > 0.05 else { return }
+            let a = min(max(s, limit.lowerBound), limit.upperBound - 0.04)
+            pad(track, to: out)
+            if (try? track.insertTimeRange(CMTimeRange(start: time(a), duration: time(0.04)), of: source, at: time(out))) != nil {
+                track.scaleTimeRange(CMTimeRange(start: time(out), duration: time(0.04)), toDuration: time(length))
+                trackEnds[track.trackID] = out + length
+            }
+        }
+        let map = state.clipMap
+        let micOffset = project.micSource?.offset ?? 0
 
-        for entry in state.clipMap.entries {
+        // Intro card: its own time before the first clip, over the first frame held (silent).
+        if map.clipsStart > 0.001, let first = map.entries.first?.clip {
+            hold(screenVideo, into: compScreen, frameAt: first.sourceStart + screenStart, limit: screenStart...screenEnd, at: 0, for: map.clipsStart)
+            hold(cameraVideo, into: compCamera, frameAt: max(first.sourceStart - project.webcamOffset, min(0.3, webcamDuration - 0.05)),
+                 limit: 0...max(0, webcamDuration), at: 0, for: map.clipsStart)
+            for track in allTracks { pad(track, to: map.clipsStart) }
+            cursor = map.clipsStart
+        }
+
+        for entry in map.entries {
             let clip = entry.clip
             let s0 = clip.sourceStart, s1 = clip.sourceEnd
             let dur = s1 - s0
@@ -277,7 +303,6 @@ enum CompositionBuilder {
                 }
             }
             insert(cameraVideo, into: compCamera, from: w0, to: w1, at: cursor, limit: 0...max(0, webcamDuration))
-            let micOffset = project.micSource?.offset ?? 0
             insert(micAudio, into: compMic, from: s0 - micOffset, to: s1 - micOffset, at: cursor, limit: 0...max(0, micDuration))
             for track in allTracks { pad(track, to: cursor + dur) }
             if abs(clip.speed - 1) > 0.001 {
@@ -288,6 +313,14 @@ enum CompositionBuilder {
             } else {
                 cursor += dur
             }
+        }
+        // Outro card: its own time after the last clip, over the last frame held (silent).
+        let tail = map.outputDuration - map.clipsEnd
+        if tail > 0.001, let last = map.entries.last?.clip {
+            hold(screenVideo, into: compScreen, frameAt: last.sourceEnd + screenStart - 0.04, limit: screenStart...screenEnd, at: cursor, for: tail)
+            hold(cameraVideo, into: compCamera, frameAt: last.sourceEnd - project.webcamOffset - 0.04, limit: 0...max(0, webcamDuration), at: cursor, for: tail)
+            for track in allTracks { pad(track, to: cursor + tail) }
+            cursor += tail
         }
         let outputDuration = cursor
 
@@ -323,6 +356,33 @@ enum CompositionBuilder {
                     at += len
                 }
                 backgroundTrack = track
+            }
+            withExtendedLifetime(videoAsset) {}
+        }
+
+        // Title-card video: plays from its start on each card (looped if the card is longer), muted.
+        var cardTrack: AVMutableCompositionTrack?
+        if let path = style.titleCardVideo, outputDuration > 0 {
+            let videoAsset = AVURLAsset(url: URL(fileURLWithPath: path))
+            if let source = try? await videoAsset.loadTracks(withMediaType: .video).first,
+               let sourceRange = try? await source.load(.timeRange), CMTimeGetSeconds(sourceRange.duration) > 0.2,
+               let track = composition.addMutableTrack(withMediaType: .video, preferredTrackID: invalid) {
+                let length = CMTimeGetSeconds(sourceRange.duration)
+                var end = 0.0
+                for kind in TitleCardKind.allCases {
+                    guard let r = style.cardRange(kind, total: outputDuration) else { continue }
+                    let start = max(r.start, end)
+                    guard r.end - start > 0.05 else { continue }
+                    if start > end + 0.001 { track.insertEmptyTimeRange(CMTimeRange(start: time(end), duration: time(start - end))) }
+                    var at = start
+                    while at < r.end - 0.01 {
+                        let len = min(length, r.end - at)
+                        try? track.insertTimeRange(CMTimeRange(start: sourceRange.start, duration: time(len)), of: source, at: time(at))
+                        at += len
+                    }
+                    end = r.end
+                }
+                cardTrack = track
             }
             withExtendedLifetime(videoAsset) {}
         }
@@ -386,7 +446,8 @@ enum CompositionBuilder {
         let fullRange = CMTimeRange(start: .zero, duration: composition.duration)
         videoComposition.instructions = [StudioInstruction(timeRange: fullRange, screenTrackID: compScreen.trackID,
                                                            cameraTrackID: compCamera?.trackID,
-                                                           backgroundTrackID: backgroundTrack?.trackID, box: box)]
+                                                           backgroundTrackID: backgroundTrack?.trackID,
+                                                           cardTrackID: cardTrack?.trackID, box: box)]
 
         return BuiltComposition(composition: composition, videoComposition: videoComposition, audioMix: audioMix, outputDuration: outputDuration)
     }

@@ -37,28 +37,32 @@ enum Theme {
 /// A pill with a hairline; `prominent`: white with dark text.
 struct GraphiteButtonStyle: ButtonStyle {
     var prominent = false
+    /// The donation button: always the brand orange (#FF4800) with white text.
+    var coffee = false
 
-    func makeBody(configuration: Configuration) -> some View { Pill(configuration: configuration, prominent: prominent) }
+    func makeBody(configuration: Configuration) -> some View { Pill(configuration: configuration, prominent: prominent, coffee: coffee) }
 
     private struct Pill: View {
         let configuration: ButtonStyle.Configuration
         let prominent: Bool
+        var coffee = false
         @Environment(\.isEnabled) private var enabled
         @Environment(\.controlSize) private var size
         @State private var hovered = false
 
         var body: some View {
             let small = size == .small || size == .mini
-            let fill: Color = prominent ? Color.white.opacity(configuration.isPressed ? 0.75 : (hovered ? 0.88 : 1))
+            let fill: Color = coffee ? Color(red: 1, green: (configuration.isPressed ? 0x3A : (hovered ? 0x5E : 0x48)) / 255.0, blue: hovered && !configuration.isPressed ? 0x1F / 255.0 : 0)
+                : prominent ? Color.white.opacity(configuration.isPressed ? 0.75 : (hovered ? 0.88 : 1))
                 : (configuration.isPressed ? Theme.pressed : (hovered ? Color.white.opacity(0.09) : Color.white.opacity(0.035)))
             configuration.label
-                .font(.system(size: small ? 11.5 : 12.5, weight: prominent ? .medium : .regular))
+                .font(.system(size: small ? 11.5 : 12.5, weight: prominent || coffee ? .medium : .regular))
                 .lineLimit(1)
                 .foregroundStyle(prominent ? Color(white: 0.09) : (configuration.role == .destructive ? Color(.sRGB, red: 1, green: 0.5, blue: 0.42, opacity: 1) : Color.white.opacity(0.88)))
                 .padding(.horizontal, small ? 10 : 13)
                 .frame(minHeight: small ? 24 : 30)
                 .background(Capsule(style: .continuous).fill(fill))
-                .overlay(Capsule(style: .continuous).strokeBorder(prominent ? .clear : Theme.hairline, lineWidth: 1))
+                .overlay(Capsule(style: .continuous).strokeBorder(prominent || coffee ? .clear : Theme.hairline, lineWidth: 1))
                 .contentShape(Capsule(style: .continuous))
                 .opacity(enabled ? 1 : 0.4)
                 .onHover { hovered = $0 }

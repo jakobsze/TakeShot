@@ -9,6 +9,18 @@ import ImageIO
 /// operations behave. Results are logged as "QA: PASS/FAIL ..." lines.
 @MainActor
 enum TestHarness {
+    /// A made-up SVG logo (an orange circle on a transparent square), written to the temp folder.
+    nonisolated static func sampleSVGLogo() -> String {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("takeshot-qa-logo.svg")
+        let svg = ##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 200 100"><circle cx="100" cy="50" r="45" fill="#FF4800"/></svg>"##
+        try? svg.write(to: url, atomically: true, encoding: .utf8)
+        if let img = FrameRenderer.drawVectorImage(url, maxSide: 1600) {
+            print("SVGLOGO: \(img.width)x\(img.height) alpha=\(img.alphaInfo.rawValue)")
+        } else {
+            print("SVGLOGO: failed")
+        }
+        return url.path
+    }
     static func runIfRequested() -> Bool {
         let env = ProcessInfo.processInfo.environment
         guard let path = env["TAKESHOT_QA"] else { return false }
@@ -21,6 +33,7 @@ enum TestHarness {
                 if parts.contains("audio") { failures += try await audioTest(folder: folder) }
                 if parts.contains("export") { failures += try await exportTest(folder: folder) }
                 if parts.contains("edits") { failures += try await editsTest(folder: folder) }
+                if parts.contains("cards") { failures += try await cardsTest(folder: folder) }
             } catch {
                 log("FAIL harness error \(error)")
                 failures += 1
@@ -41,8 +54,8 @@ enum TestHarness {
                            defaultArrow: RenderAssets.defaultArrow, recordingSize: base.renderState.recordingSize)
     }
 
-    private static func renderFrames(_ state: RenderState, times: [Double]) async throws -> [CGImage] {
-        let canvas = state.canvasSize(shortSide: 360)
+    private static func renderFrames(_ state: RenderState, times: [Double], shortSide: CGFloat = 360) async throws -> [CGImage] {
+        let canvas = state.canvasSize(shortSide: shortSide)
         let built = try await CompositionBuilder.build(state: state, box: RenderStateBox(state, highQuality: false), renderSize: canvas, fps: 30)
         let gen = AVAssetImageGenerator(asset: built.composition)
         gen.videoComposition = built.videoComposition
@@ -165,6 +178,7 @@ enum TestHarness {
             ("device.phone", { $0.style.deviceFrame = .phone }),
             ("device.tablet", { $0.style.deviceFrame = .tablet }),
             ("brand.logo", { $0.style.logoPath = Wallpaper.all.first?.path; $0.style.logoSize = 0.3 }),
+            ("brand.svgLogo", { $0.style.logoPath = TestHarness.sampleSVGLogo(); $0.style.logoSize = 0.3 }),
             ("brand.introCard", { $0.style.introTitle = "QA intro"; $0.style.introDuration = d * 0.5 }),
             ("brand.outroCard", { $0.style.outroTitle = "QA outro"; $0.style.outroDuration = 1 }),
             ("clip.speed", { $0.clips[0].speed = 2 }),
@@ -203,7 +217,10 @@ enum TestHarness {
             var p = base
             mutate(&p)
             do {
-                let frames = try await renderFrames(makeState(model, p), times: times)
+                // An outro card adds time after the video: look at the new end instead of the old one.
+                let total = p.clipMap.outputDuration
+                let caseTimes = p.style.hasCard(.outro) ? times.map { abs($0 - (d - 0.25)) < 0.001 ? total - 0.25 : $0 } : times
+                let frames = try await renderFrames(makeState(model, p), times: caseTimes)
                 let scores = zip(baseline, frames).map { diff($0, $1) }
                 let best = scores.max() ?? 0
                 let ok = best >= 3
@@ -213,6 +230,116 @@ enum TestHarness {
                 failures += 1
                 log("FAIL option \(name) error=\(error)")
             }
+        }
+        return failures
+    }
+
+    // MARK: - Title cards
+
+    /// Each card option must change the drawn card; a video background must move between two
+    /// times while a colour one doesn't; the outro must show at the end.
+    /// TAKESHOT_QA_CARD_FRAMES=<folder>: also writes the card checks' frames there as 1080p PNGs, to look at.
+    private static func saveCardFrames(_ name: String, _ state: RenderState, times: [Double]) async throws {
+        guard let path = ProcessInfo.processInfo.environment["TAKESHOT_QA_CARD_FRAMES"] else { return }
+        let frames = try await renderFrames(state, times: times, shortSide: 1080)
+        for (i, frame) in frames.enumerated() {
+            let rep = NSBitmapImageRep(cgImage: frame)
+            try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path).appendingPathComponent("\(name)-\(i).png"))
+        }
+    }
+
+    private static func cardsTest(folder: URL) async throws -> Int {
+        let model = try await EditorModel.load(folder: folder)
+        var base = model.project
+        let d = base.duration
+        base.clips = [Clip(sourceStart: 0, sourceEnd: d)]
+        base.zoomRanges = []
+        base.masks = []
+        base.layouts = []
+        base.captions = []
+        base.style = StyleConfig()
+        base.style.introTitle = "QA intro"
+        base.style.introSubtitle = "Subtitle"
+        base.style.introDuration = d * 0.6
+        base.style.titleCardShowsLogo = false
+        let times = [0.1, d * 0.3]
+        let baseline = try await renderFrames(makeState(model, base), times: times)
+        var failures = 0
+        func check(_ name: String, _ ok: Bool, _ detail: String) {
+            if !ok { failures += 1 }
+            log("\(ok ? "PASS" : "FAIL") card \(name) \(detail)")
+        }
+        let still = diff(baseline[0], baseline[1])
+        check("colourIsStill", still < 3, "changedPixels=\(Int(still))")
+        let font = BrandFont.families.first { ["Georgia", "Times New Roman", "Courier New", "Menlo"].contains($0) } ?? BrandFont.families.first ?? ""
+        let cases: [(String, (inout Project) -> Void)] = [
+            ("font.\(font)", { $0.style.brandFontName = font }),
+            ("image", { $0.style.titleCardBackground = .image; $0.style.titleCardImagePath = Wallpaper.all.first?.path }),
+            ("video", { $0.style.titleCardBackground = .video; $0.style.titleCardVideoPath = folder.appendingPathComponent($0.screenFileName).path }),
+            ("titleMoved", { $0.style.titleCardTitlePlacement = CardPlacement(x: 0.25, y: 0.2) }),
+            ("titleBigger", { $0.style.titleCardTitlePlacement = CardPlacement(x: 0.5, y: 0.45, scale: 2) }),
+            ("svgLogo", { $0.style.titleCardShowsLogo = true; $0.style.logoPath = sampleSVGLogo(); $0.style.logoOpacity = 0 }),
+        ]
+        for (name, mutate) in cases {
+            var p = base
+            mutate(&p)
+            let frames = try await renderFrames(makeState(model, p), times: times)
+            try await saveCardFrames(name, makeState(model, p), times: times)
+            let scores = zip(baseline, frames).map { diff($0, $1) }
+            check(name, (scores.min() ?? 0) >= 3, "changedPixels=\(scores.map { Int($0) })")
+            if name == "video" {
+                let moving = diff(frames[0], frames[1])
+                check("videoPlays", moving >= 3, "changedPixels=\(Int(moving))")
+            }
+        }
+        // Cards add their own time: the video plays in full after the intro and before the outro.
+        var noCards = base
+        noCards.style.introTitle = ""; noCards.style.introSubtitle = ""
+        var both = base
+        both.style.introDuration = 1.5
+        both.style.outroTitle = "QA outro"
+        both.style.outroDuration = 1
+        let bothState = makeState(model, both)
+        let built = try await CompositionBuilder.build(state: bothState, box: RenderStateBox(bothState, highQuality: false),
+                                                       renderSize: bothState.canvasSize(shortSide: 360), fps: 30)
+        let expected = d + 1.5 + 1
+        check("addsTime", abs(built.outputDuration - expected) < 0.05 && abs(CMTimeGetSeconds(built.composition.duration) - expected) < 0.05,
+              "duration=\(String(format: "%.2f", built.outputDuration)) composition=\(String(format: "%.2f", CMTimeGetSeconds(built.composition.duration))) expected=\(String(format: "%.2f", expected))")
+        let plain = try await renderFrames(makeState(model, noCards), times: [0.5, d - 0.3])
+        let carded = try await renderFrames(bothState, times: [1.5 + 0.5, 1.5 + d - 0.3, 0.1, 1.5 + d + 0.9])
+        let startShift = diff(plain[0], carded[0]), endShift = diff(plain[1], carded[1])
+        check("videoAfterIntro", startShift < 3, "changedPixels=\(Int(startShift)) (video at 0.5 s vs carded at 2.0 s)")
+        check("videoBeforeOutro", endShift < 3, "changedPixels=\(Int(endShift))")
+        let introShown = diff(plain[0], carded[2]), outroShown = diff(plain[1], carded[3])
+        check("introAtStart", introShown >= 3, "changedPixels=\(Int(introShown))")
+        check("outroAtEnd", outroShown >= 3, "changedPixels=\(Int(outroShown))")
+        try await saveCardFrames("colour", makeState(model, base), times: [d * 0.3])
+        try await saveCardFrames("outro", bothState, times: [1.5 + d + 0.9])
+        // The layout the preview's editing boxes use must match where the card is drawn: the
+        // title box's centre pixel is text-coloured (white) on the dark card.
+        var placed = base.style
+        placed.titleCardTitlePlacement = CardPlacement(x: 0.3, y: 0.3, scale: 1.5)
+        placed.introSubtitle = ""
+        var p = base
+        p.style = placed
+        let state = makeState(model, p)
+        let canvas = state.canvasSize(shortSide: 360)
+        let layout = RenderAssets.titleCardLayout(size: canvas, title: placed.introTitle, subtitle: "", style: placed, logo: nil)
+        let img = try await renderFrames(state, times: [0.1])[0]
+        if let r = layout.title {
+            var bright = 0
+            if let data = img.dataProvider?.data, let ptr = CFDataGetBytePtr(data) {
+                let bpr = img.bytesPerRow, bpp = img.bitsPerPixel / 8
+                for y in stride(from: Int(r.minY), to: Int(r.maxY), by: 1) {
+                    for x in stride(from: Int(r.minX), to: Int(r.maxX), by: 1) where x >= 0 && y >= 0 && x < img.width && y < img.height {
+                        let o = y * bpr + x * bpp
+                        if ptr[o] > 200 && ptr[o + 1] > 200 && ptr[o + 2] > 200 { bright += 1 }
+                    }
+                }
+            }
+            check("layoutMatches", bright > 30, "whitePixelsInTitleBox=\(bright) box=\(r.integral)")
+        } else {
+            check("layoutMatches", false, "no title rect")
         }
         return failures
     }
@@ -280,7 +407,8 @@ enum TestHarness {
             cases.append(("mic.mute", { $0.style.muteMicrophone = true }, "lower"))
             cases.append(("mic.volumeDouble", { $0.style.microphoneVolume = 2 }, "higher"))
         }
-        if base.hasSystemAudio {
+        // Not when the system audio is already muted to measure the mic (TAKESHOT_QA_MIC_ONLY).
+        if base.hasSystemAudio && !base.style.muteSystemAudio {
             cases.append(("system.mute", { $0.style.muteSystemAudio = true }, "lower"))
             cases.append(("system.volumeHalf", { $0.style.systemAudioVolume = 0.5 }, "lower"))
         }
@@ -515,7 +643,10 @@ enum TestHarness {
         }
         func settle() async { try? await Task.sleep(nanoseconds: 400_000_000) }
         let original = model.project
+        // Durations below are the recording's own: no cards adding time before or after it.
+        model.updateStyle { $0.introTitle = ""; $0.introSubtitle = ""; $0.outroTitle = ""; $0.outroSubtitle = "" }
         model.resetCuts()
+        await model.rebuildComposition()
         let fullDuration = model.duration
 
         model.seek(to: model.duration * 0.5)
@@ -617,6 +748,18 @@ enum TestHarness {
         let count = (try? model.importCaptions(from: srtURL, replacing: true)) ?? 0
         check("importCaptions", count == 2 && model.project.captions.count == 2, "count=\(count)")
         model.mutate { $0.captions = savedCaptions }
+        // Cards add time: lengthening the intro keeps the playhead on the same video frame.
+        model.updateStyle { $0.introTitle = "QA intro"; $0.introDuration = 2 }
+        await model.rebuildComposition()
+        model.seek(to: 2 + model.project.duration * 0.4)
+        let frameBefore = model.sourceTimeAtPlayhead
+        model.setCardLength(.intro, 3.5)
+        // The edit starts its own preview rebuild, which moves the playhead when it's done.
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
+        check("introKeepsFrame", abs(model.sourceTimeAtPlayhead - frameBefore) < 0.05,
+              "source before=\(String(format: "%.2f", frameBefore)) after=\(String(format: "%.2f", model.sourceTimeAtPlayhead)) playhead=\(String(format: "%.2f", model.playhead))")
+        model.updateStyle { $0.introTitle = "" }
+        await model.rebuildComposition()
         try? FileManager.default.removeItem(at: srtURL)
         await settle()
         let waveformBins = model.waveform.count

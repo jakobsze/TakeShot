@@ -128,7 +128,7 @@ final class FrameRenderer: @unchecked Sendable {
     // MARK: - Entry point
 
     func render(state: RenderState, outputTime: Double, screen: CIImage?, camera: CIImage?, cameraMask: CIImage?,
-                backgroundFrame: CIImage? = nil,
+                backgroundFrame: CIImage? = nil, cardFrame: CIImage? = nil,
                 cameraFocus: CGPoint? = nil, canvas: CGSize, highQuality: Bool, transparent: Bool = false) -> CIImage {
         let style = state.project.style
         let H = canvas.height
@@ -308,19 +308,19 @@ final class FrameRenderer: @unchecked Sendable {
             output = logoLayer(logo, style: style, canvas: canvas, unit: normal.unit).composited(over: output)
         }
         let total = state.clipMap.outputDuration
-        let intro = (!style.introTitle.isEmpty || !style.introSubtitle.isEmpty) ? min(style.introDuration, total) : 0
-        let outro = (!style.outroTitle.isEmpty || !style.outroSubtitle.isEmpty) ? min(style.outroDuration, total) : 0
         let fade = 0.4
-        if intro > 0, outputTime < intro {
-            let alpha = min(1, max(0, (intro - outputTime) / fade))
-            if let card = titleCard(title: style.introTitle, subtitle: style.introSubtitle, style: style, canvas: canvas) {
-                output = applyAlpha(CIImage(cgImage: card), alpha).composited(over: output)
+        for kind in TitleCardKind.allCases {
+            guard let r = style.cardRange(kind, total: total), outputTime >= r.start, outputTime <= r.end else { continue }
+            let alpha = min(1, max(0, kind == .intro ? (r.end - outputTime) / fade : (outputTime - r.start) / fade))
+            let videoBack = style.titleCardVideo != nil
+            guard let card = titleCard(kind, style: style, canvas: canvas, clear: videoBack && cardFrame != nil) else { break }
+            var layer = CIImage(cgImage: card)
+            if videoBack, let cardFrame {
+                let fill = CIImage(color: CIColor(cgColor: CGColor.fromHex(style.titleCardColorHex))).cropped(to: canvasRect)
+                layer = layer.composited(over: aspectFilled(cardFrame, canvas: canvas).composited(over: fill))
             }
-        } else if outro > 0, outputTime > total - outro {
-            let alpha = min(1, max(0, (outputTime - (total - outro)) / fade))
-            if let card = titleCard(title: style.outroTitle, subtitle: style.outroSubtitle, style: style, canvas: canvas) {
-                output = applyAlpha(CIImage(cgImage: card), alpha).composited(over: output)
-            }
+            output = applyAlpha(layer, alpha).composited(over: output)
+            break
         }
 
         return output.cropped(to: canvasRect)
@@ -392,15 +392,34 @@ final class FrameRenderer: @unchecked Sendable {
         lock.lock()
         if let cached = logoCache[path] { lock.unlock(); return cached }
         lock.unlock()
-        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
-                                                                          kCGImageSourceThumbnailMaxPixelSize: 1600,
-                                                                          kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary)
-        else { return nil }
+        let url = URL(fileURLWithPath: path)
+        let decoded: CGImage? = {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCount(source) > 0 else { return nil }
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                                                  kCGImageSourceThumbnailMaxPixelSize: 1600,
+                                                                  kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary)
+        }()
+        // ImageIO can't read SVG (or PDF); AppKit draws those as vectors.
+        guard let image = decoded ?? Self.drawVectorImage(url, maxSide: 1600) else { return nil }
         lock.lock()
         logoCache[path] = image
         lock.unlock()
         return image
+    }
+
+    /// Draws an SVG/PDF file to a transparent bitmap whose longer side is `maxSide` pixels.
+    static func drawVectorImage(_ url: URL, maxSide: CGFloat) -> CGImage? {
+        guard let ns = NSImage(contentsOf: url), ns.size.width > 0, ns.size.height > 0 else { return nil }
+        let scale = maxSide / max(ns.size.width, ns.size.height)
+        let w = max(1, Int((ns.size.width * scale).rounded())), h = max(1, Int((ns.size.height * scale).rounded()))
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        ns.draw(in: NSRect(x: 0, y: 0, width: w, height: h), from: .zero, operation: .copy, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
     }
 
     private func logoLayer(_ logo: CGImage, style: StyleConfig, canvas: CGSize, unit: CGFloat) -> CIImage {
@@ -421,19 +440,62 @@ final class FrameRenderer: @unchecked Sendable {
         return applyAlpha(image, style.logoOpacity)
     }
 
-    private func titleCard(title: String, subtitle: String, style: StyleConfig, canvas: CGSize) -> CGImage? {
-        let logo = style.titleCardShowsLogo ? brandLogo(style.logoPath) : nil
-        let key = "\(title)|\(subtitle)|\(style.titleCardColorHex)|\(style.titleCardTextHex)|\(logo == nil ? "" : style.logoPath ?? "")|\(Int(canvas.width))x\(Int(canvas.height))"
+    /// The logo as drawn on title cards (nil when cards don't show it).
+    func cardLogo(_ style: StyleConfig) -> CGImage? { style.titleCardShowsLogo ? brandLogo(style.logoPath) : nil }
+
+    private func titleCard(_ kind: TitleCardKind, style: StyleConfig, canvas: CGSize, clear: Bool) -> CGImage? {
+        let title = style.cardTitle(kind), subtitle = style.cardSubtitle(kind)
+        let logo = cardLogo(style)
+        let image = style.titleCardBackground == .image && !clear ? cardImage(style.titleCardImagePath) : nil
+        let place = [style.titleCardLogoPlacement, style.titleCardTitlePlacement, style.titleCardSubtitlePlacement]
+            .map { $0.map { "\($0.x),\($0.y),\($0.scale)" } ?? "-" }.joined(separator: ";")
+        let key = [title, subtitle, style.titleCardColorHex, style.titleCardTextHex, logo == nil ? "" : style.logoPath ?? "",
+                   style.brandFontName, image == nil ? "" : style.titleCardImagePath ?? "", clear ? "clear" : "", place,
+                   "\(Int(canvas.width))x\(Int(canvas.height))"].joined(separator: "|")
         lock.lock()
         if let cached = titleCardCache[key] { lock.unlock(); return cached }
         lock.unlock()
-        let image = RenderAssets.titleCard(size: canvas, title: title, subtitle: subtitle, backgroundHex: style.titleCardColorHex,
-                                           textHex: style.titleCardTextHex, logo: logo)
+        let card = RenderAssets.titleCard(size: canvas, title: title, subtitle: subtitle, style: style, logo: logo,
+                                          backgroundImage: image, clear: clear)
         lock.lock()
         if titleCardCache.count > 8 { titleCardCache.removeAll() }
-        titleCardCache[key] = image
+        titleCardCache[key] = card
+        lock.unlock()
+        return card
+    }
+
+    private var cardImageCache: [String: CGImage] = [:]
+
+    /// A card's background picture, at most 3840 px on its longer side.
+    private func cardImage(_ path: String?) -> CGImage? {
+        guard let path, !path.isEmpty else { return nil }
+        lock.lock()
+        if let cached = cardImageCache[path] { lock.unlock(); return cached }
+        lock.unlock()
+        let url = URL(fileURLWithPath: path)
+        let decoded: CGImage? = {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCount(source) > 0 else { return nil }
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                                                  kCGImageSourceThumbnailMaxPixelSize: 3840,
+                                                                  kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary)
+        }()
+        guard let image = decoded ?? Self.drawVectorImage(url, maxSide: 3840) else { return nil }
+        lock.lock()
+        if cardImageCache.count > 4 { cardImageCache.removeAll() }
+        cardImageCache[path] = image
         lock.unlock()
         return image
+    }
+
+    private func aspectFilled(_ frame: CIImage, canvas: CGSize) -> CIImage {
+        let rect = CGRect(origin: .zero, size: canvas)
+        let e = frame.extent
+        guard e.width > 0, e.height > 0 else { return CIImage(color: .black).cropped(to: rect) }
+        let fill = max(canvas.width / e.width, canvas.height / e.height)
+        return frame.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY)
+            .concatenating(CGAffineTransform(scaleX: fill, y: fill))
+            .concatenating(CGAffineTransform(translationX: (canvas.width - e.width * fill) / 2, y: (canvas.height - e.height * fill) / 2)))
+            .cropped(to: rect)
     }
 
     /// Camera motion blur for a whole-scene zoom. Same strength as the in-frame

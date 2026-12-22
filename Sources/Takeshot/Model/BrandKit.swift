@@ -1,6 +1,6 @@
 import Foundation
 
-/// A saved brand: logo, title-card colours and intro/outro text. Applying it
+/// A saved brand: logo, font, title-card look and intro/outro text. Applying it
 /// changes only these fields, so a project keeps its own layout and
 /// background. Stored as JSON in Application Support/Takeshot/Brands, with a
 /// copy of the logo next to it (so moving the original doesn't break it).
@@ -18,6 +18,14 @@ struct BrandKit: Codable, Equatable {
     var titleCardColorHex = "111114"
     var titleCardTextHex = "FFFFFF"
     var titleCardShowsLogo = true
+    // Added later, so optional: older kits don't have them.
+    var brandFontName: String?
+    var titleCardBackground: TitleCardBackground?
+    var titleCardImagePath: String?
+    var titleCardVideoPath: String?
+    var titleCardLogoPlacement: CardPlacement?
+    var titleCardTitlePlacement: CardPlacement?
+    var titleCardSubtitlePlacement: CardPlacement?
 
     init(style: StyleConfig, logoFileName: String?) {
         self.logoFileName = logoFileName
@@ -33,6 +41,13 @@ struct BrandKit: Codable, Equatable {
         titleCardColorHex = style.titleCardColorHex
         titleCardTextHex = style.titleCardTextHex
         titleCardShowsLogo = style.titleCardShowsLogo
+        brandFontName = style.brandFontName
+        titleCardBackground = style.titleCardBackground
+        titleCardImagePath = style.titleCardImagePath
+        titleCardVideoPath = style.titleCardVideoPath
+        titleCardLogoPlacement = style.titleCardLogoPlacement
+        titleCardTitlePlacement = style.titleCardTitlePlacement
+        titleCardSubtitlePlacement = style.titleCardSubtitlePlacement
     }
 
     func apply(to style: inout StyleConfig, logoPath: String?) {
@@ -49,6 +64,13 @@ struct BrandKit: Codable, Equatable {
         style.titleCardColorHex = titleCardColorHex
         style.titleCardTextHex = titleCardTextHex
         style.titleCardShowsLogo = titleCardShowsLogo
+        style.brandFontName = brandFontName ?? ""
+        style.titleCardBackground = titleCardBackground ?? .color
+        style.titleCardImagePath = titleCardImagePath
+        style.titleCardVideoPath = titleCardVideoPath
+        style.titleCardLogoPlacement = titleCardLogoPlacement
+        style.titleCardTitlePlacement = titleCardTitlePlacement
+        style.titleCardSubtitlePlacement = titleCardSubtitlePlacement
     }
 }
 

@@ -917,6 +917,92 @@ private struct CaptionsInspector: View {
     }
 }
 
+// MARK: - Title cards
+
+/// Font, background and colours shared by the intro and outro cards.
+struct TitleCardStyleControls: View {
+    @ObservedObject var model: EditorModel
+    @State private var families: [String] = []
+
+    var body: some View {
+        let style = model.project.style
+        Picker("Font", selection: styleBinding(model, \.brandFontName)) {
+            Text("System").tag("")
+            if !style.brandFontName.isEmpty, !families.contains(style.brandFontName) {
+                Text(style.brandFontName).tag(style.brandFontName) // saved font that isn't installed here
+            }
+            Divider()
+            ForEach(families, id: \.self) { Text($0).tag($0) }
+        }
+        .onAppear { if families.isEmpty { families = BrandFont.families } }
+        Picker("Background", selection: styleBinding(model, \.titleCardBackground)) {
+            ForEach(TitleCardBackground.allCases, id: \.self) { Text($0.label).tag($0) }
+        }
+        .pickerStyle(.segmented)
+        switch style.titleCardBackground {
+        case .color:
+            EmptyView()
+        case .image:
+            fileRow(style.titleCardImagePath, types: [.image], tip: "Choose the card's background picture") { p in model.updateStyle { $0.titleCardImagePath = p } }
+        case .video:
+            fileRow(style.titleCardVideoPath, types: [.movie], tip: "Choose the card's background video (muted, plays from its start)") { p in model.updateStyle { $0.titleCardVideoPath = p } }
+        }
+        ColorPicker(style.titleCardBackground == .color ? "Background colour" : "Colour behind", selection: styleColorBinding(model, \.titleCardColorHex))
+        ColorPicker("Text", selection: styleColorBinding(model, \.titleCardTextHex))
+        Toggle("Show logo on cards", isOn: styleBinding(model, \.titleCardShowsLogo))
+        if style.titleCardLogoPlacement != nil || style.titleCardTitlePlacement != nil || style.titleCardSubtitlePlacement != nil {
+            Button("Centre logo and text again") {
+                model.updateStyle { s in TitleCardPart.allCases.forEach { s.setCardPlacement($0, nil) } }
+            }
+        }
+    }
+
+    private func fileRow(_ path: String?, types: [UTType], tip: String, set: @escaping (String?) -> Void) -> some View {
+        HStack {
+            Text(path.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "None")
+                .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+            Spacer()
+            Button("Choose…") {
+                let panel = NSOpenPanel()
+                panel.allowedContentTypes = types
+                if panel.runModal() == .OK, let url = panel.url { set(url.path) }
+            }
+            .tip(tip)
+            if path != nil {
+                Button { set(nil) } label: { symbolImage("xmark.circle.fill") }
+                    .buttonStyle(.borderless)
+                    .tip("Remove it")
+            }
+        }
+    }
+}
+
+/// Shown when a card is selected on the timeline.
+struct TitleCardInspector: View {
+    @ObservedObject var model: EditorModel
+    let kind: TitleCardKind
+
+    var body: some View {
+        let intro = kind == .intro
+        Section {
+            Label(kind.label, symbol: "textformat").font(.headline)
+            TextField("Title", text: styleBinding(model, intro ? \.introTitle : \.outroTitle))
+            TextField("Subtitle", text: styleBinding(model, intro ? \.introSubtitle : \.outroSubtitle))
+            LabeledSlider(label: "Length", value: Binding(get: { model.project.style.cardDuration(kind) },
+                                                          set: { model.setCardLength(kind, $0, coalesce: "card-length") }),
+                          range: 0.5...15, format: "%.1f", suffix: "s")
+            Text("Drag the logo, title or subtitle on the preview to move it; drag its corner to resize it.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        Section("Look (both cards)") {
+            TitleCardStyleControls(model: model)
+        }
+        Section {
+            Button("Remove \(kind == .intro ? "intro" : "outro") card", role: .destructive) { model.deleteSelected() }
+        }
+    }
+}
+
 // MARK: - Brand
 
 private struct BrandInspector: View {
@@ -975,19 +1061,17 @@ private struct BrandInspector: View {
             Group2(title: "Intro card") {
                 TextField("Title", text: styleBinding(model, \.introTitle))
                 TextField("Subtitle", text: styleBinding(model, \.introSubtitle))
-                LabeledSlider(label: "Length", value: styleBinding(model, \.introDuration), range: 1...8, format: "%.1f", suffix: "s")
+                LabeledSlider(label: "Length", value: styleBinding(model, \.introDuration), range: 0.5...15, format: "%.1f", suffix: "s")
             }
             Group2(title: "Outro card") {
                 TextField("Title", text: styleBinding(model, \.outroTitle))
                 TextField("Subtitle", text: styleBinding(model, \.outroSubtitle))
-                LabeledSlider(label: "Length", value: styleBinding(model, \.outroDuration), range: 1...8, format: "%.1f", suffix: "s")
+                LabeledSlider(label: "Length", value: styleBinding(model, \.outroDuration), range: 0.5...15, format: "%.1f", suffix: "s")
             }
             Group2(title: "Card style") {
-                ColorPicker("Background", selection: styleColorBinding(model, \.titleCardColorHex))
-                ColorPicker("Text", selection: styleColorBinding(model, \.titleCardTextHex))
-                Toggle("Show logo on cards", isOn: styleBinding(model, \.titleCardShowsLogo))
-                Text("Cards cover the start and end of the video and fade out and in. Leave a title empty for no card.")
-                    .font(.caption).foregroundStyle(.secondary)
+                TitleCardStyleControls(model: model)
+                Text("Cards add their own time before and after the video, then fade into and out of it. Leave a title empty for no card. They also show on the timeline, where you can drag their length, and on the paused preview, where you can move and resize the logo, title and subtitle.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
         .alert("Save brand kit", isPresented: $showSave) {
@@ -1072,8 +1156,10 @@ private struct SelectionInspector: View {
                         timeRangeFields(start: a.start, end: a.end) { s, e in model.updateAnnotation(id, coalesce: "times") { $0.start = s; $0.end = e } }
                     }
                 }
+            case .card(let kind):
+                if model.project.style.hasCard(kind) { TitleCardInspector(model: model, kind: kind) }
             case nil:
-                Text("Select a segment, zoom, text, mask or layout on the timeline to edit it here.")
+                Text("Select something on the timeline (a segment, zoom, text, mask, layout, caption or card) to edit it here.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

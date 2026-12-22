@@ -66,13 +66,13 @@ struct SupportButton: View {
     }
 }
 
-/// The donation button in the style of the donation page: yellow rounded
-/// rectangle, black text and a takeaway cup. Its fixed colours are deliberate
+/// The donation button: our orange (#FF4800, as on the website) rounded
+/// rectangle, white text and a takeaway cup. Its fixed colours are deliberate
 /// (a brand button, the same in light and dark mode), unlike the rest of the UI.
 struct CoffeeButton: View {
     var compact = false
 
-    private static let yellow = Color(red: 1, green: 0xDD / 255.0, blue: 0)
+    private static let orange = Color(red: 1, green: 0x48 / 255.0, blue: 0)
 
     var body: some View {
         let height: CGFloat = compact ? 26 : 38
@@ -84,12 +84,12 @@ struct CoffeeButton: View {
                     .frame(width: height * 0.4, height: height * 0.56)
                 Text("Buy me a coffee")
                     .font(.system(size: height * 0.42, weight: .medium))
-                    .foregroundStyle(.black)
+                    .foregroundStyle(.white)
                     .fixedSize()
             }
             .padding(.horizontal, height * 0.42)
             .frame(height: height)
-            .background(RoundedRectangle(cornerRadius: height * 0.2, style: .continuous).fill(Self.yellow))
+            .background(RoundedRectangle(cornerRadius: height * 0.2, style: .continuous).fill(Self.orange))
             .contentShape(RoundedRectangle(cornerRadius: height * 0.2, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -99,8 +99,8 @@ struct CoffeeButton: View {
 }
 
 /// Toolbar version: a native prominent button, so it has exactly the shape and
-/// height of the other toolbar buttons (e.g. Export), tinted yellow with
-/// black text and the takeaway cup.
+/// height of the other toolbar buttons (e.g. Export), always our orange with
+/// white text and the takeaway cup.
 struct CoffeeToolbarButton: View {
     var body: some View {
         Button {
@@ -112,7 +112,7 @@ struct CoffeeToolbarButton: View {
                 Text("Buy me a coffee")
                     .fixedSize()
             }
-            .foregroundStyle(Theme.isGraphite ? Color.white.opacity(0.88) : .black)
+            .foregroundStyle(.white)
             .padding(.horizontal, 2)
         }
         .modifier(CoffeeToolbarStyle())
@@ -122,13 +122,13 @@ struct CoffeeToolbarButton: View {
     }
 }
 
-/// Yellow, or in graphite the same quiet pill as its neighbours (the cup keeps it recognisable).
+/// Always our orange (#FF4800): the pill shape of its neighbours in graphite, a native prominent button otherwise.
 private struct CoffeeToolbarStyle: ViewModifier {
     func body(content: Content) -> some View {
         if Theme.isGraphite {
-            content.buttonStyle(GraphiteButtonStyle())
+            content.buttonStyle(GraphiteButtonStyle(coffee: true))
         } else {
-            content.buttonStyle(.borderedProminent).tint(Color(red: 1, green: 0xDD / 255.0, blue: 0))
+            content.buttonStyle(.borderedProminent).tint(Color(red: 1, green: 0x48 / 255.0, blue: 0))
         }
     }
 }

@@ -10,6 +10,8 @@ enum EditorSelection: Hashable {
     case layout(UUID)
     case caption(UUID)
     case annotation(UUID)
+    /// The intro or outro title card.
+    case card(TitleCardKind)
 }
 
 /// All editor state for one project: the project document with undo/redo,
@@ -155,6 +157,7 @@ final class EditorModel: ObservableObject {
     func seek(to t: Double) {
         let clamped = min(max(0, t), max(0, duration))
         playhead = clamped
+        seekAfterRebuild = nil
         scrubTarget = nil
         player.seek(to: CompositionBuilder.time(clamped), toleranceBefore: .zero, toleranceAfter: .zero)
     }
@@ -307,6 +310,13 @@ final class EditorModel: ObservableObject {
             extendingSelection = false
         }
         scheduleSave()
+        // The intro's length moves the whole video in output time: keep the playhead on the same
+        // video frame (from where it will be once a rebuild still waiting is done).
+        let leadChange = next.style.cardLength(.intro) - previous.style.cardLength(.intro)
+        let target = seekAfterRebuild ?? playhead
+        if abs(leadChange) > 0.0005, target >= previous.style.cardLength(.intro) {
+            seekAfterRebuild = max(0, target + leadChange)
+        }
 
         if needsNewComposition(previous, next) {
             Task { await rebuildComposition() }
@@ -319,7 +329,10 @@ final class EditorModel: ObservableObject {
         let sa = a.style, sb = b.style
         let videoBackgroundChanged = (sa.backgroundType == .video || sb.backgroundType == .video)
             && (sa.backgroundType != sb.backgroundType || sa.backgroundVideoPath != sb.backgroundVideoPath)
-        return a.clips != b.clips || videoBackgroundChanged
+        // Cards add their own time before and after the clips; the card video track is laid out at their times.
+        let cardVideoChanged = sa.cardLength(.intro) != sb.cardLength(.intro) || sa.cardLength(.outro) != sb.cardLength(.outro)
+            || sa.titleCardVideo != sb.titleCardVideo
+        return a.clips != b.clips || videoBackgroundChanged || cardVideoChanged
             || sa.aspectRatio != sb.aspectRatio || sa.cropRect != sb.cropRect
             || sa.customWidth != sb.customWidth || sa.customHeight != sb.customHeight
             || sa.masterVolume != sb.masterVolume || sa.microphoneVolume != sb.microphoneVolume || sa.systemAudioVolume != sb.systemAudioVolume
@@ -375,7 +388,8 @@ final class EditorModel: ObservableObject {
             player.pause()
             player.replaceCurrentItem(with: item)
             previewCanvas = canvas
-            playhead = min(playhead, built.outputDuration)
+            playhead = min(seekAfterRebuild ?? playhead, built.outputDuration)
+            seekAfterRebuild = nil
             await player.seek(to: CompositionBuilder.time(playhead), toleranceBefore: .zero, toleranceAfter: .zero)
             if wasPlaying { player.play() }
         } catch {
@@ -447,6 +461,7 @@ final class EditorModel: ObservableObject {
         case .layout(let id): return project.layouts.contains { $0.id == id }
         case .caption(let id): return project.captions.contains { $0.id == id }
         case .annotation(let id): return project.annotations.contains { $0.id == id }
+        case .card(let kind): return project.style.hasCard(kind)
         }
     }
 
@@ -497,6 +512,8 @@ final class EditorModel: ObservableObject {
                 case .layout(let id): p.layouts.removeAll { $0.id == id }
                 case .caption(let id): p.captions.removeAll { $0.id == id }
                 case .annotation(let id): p.annotations.removeAll { $0.id == id }
+                case .card(.intro): p.style.introTitle = ""; p.style.introSubtitle = ""
+                case .card(.outro): p.style.outroTitle = ""; p.style.outroSubtitle = ""
                 }
             }
         }
@@ -513,7 +530,7 @@ final class EditorModel: ObservableObject {
         case .layout(let id): return project.layouts.first { $0.id == id }.map { ($0.start, $0.end) }
         case .caption(let id): return project.captions.first { $0.id == id }.map { ($0.start, $0.end) }
         case .annotation(let id): return project.annotations.first { $0.id == id }.map { ($0.start, $0.end) }
-        case .clip: return nil
+        case .clip, .card: return nil
         }
     }
 
@@ -535,10 +552,48 @@ final class EditorModel: ObservableObject {
                     if let i = p.captions.firstIndex(where: { $0.id == id }) { p.captions[i].start = o.start + d; p.captions[i].end = o.end + d }
                 case .annotation(let id):
                     if let i = p.annotations.firstIndex(where: { $0.id == id }) { p.annotations[i].start = o.start + d; p.annotations[i].end = o.end + d }
-                case .clip: break
+                case .clip, .card: break
                 }
             }
         }
+    }
+
+    // MARK: - Title cards
+
+    /// Adds the card with a placeholder title, selects it and shows it on the preview.
+    func addCard(_ kind: TitleCardKind) {
+        let added = !project.style.hasCard(kind)
+        if added {
+            updateStyle {
+                if kind == .intro { $0.introTitle = "Title" } else { $0.outroTitle = "Thanks for watching" }
+            }
+        }
+        selectCard(kind)
+        // The card adds time: the player only reaches it once the preview is rebuilt.
+        if added { seekAfterRebuild = cardEditTime(kind, total: project.clipMap.outputDuration) }
+    }
+
+    /// A paused time inside the card, clear of its fade.
+    private func cardEditTime(_ kind: TitleCardKind, total: Double) -> Double? {
+        guard let r = project.style.cardRange(kind, total: total) else { return nil }
+        return kind == .intro ? min(r.end - 0.45, r.start + 0.1) : max(r.start + 0.45, r.end - 0.05)
+    }
+
+    /// Where the playhead goes once the pending preview rebuild is done (nil: it stays).
+    private var seekAfterRebuild: Double?
+
+    /// Selects a card and moves the playhead into it, so it can be edited on the preview.
+    func selectCard(_ kind: TitleCardKind) {
+        selection = .card(kind)
+        guard let t = cardEditTime(kind, total: duration) else { return }
+        pause()
+        seek(to: t)
+    }
+
+    /// Sets a card's length (seconds), 0.5…30 s. The card adds that much time to the video.
+    func setCardLength(_ kind: TitleCardKind, _ seconds: Double, coalesce: String? = nil) {
+        let v = min(max(0.5, seconds), 30)
+        updateStyle(coalesce) { if kind == .intro { $0.introDuration = v } else { $0.outroDuration = v } }
     }
 
     // MARK: - Clips

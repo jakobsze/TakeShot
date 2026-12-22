@@ -4,15 +4,27 @@ import SwiftUI
 /// the inspector's tab bar.
 struct AddBar: View {
     @ObservedObject var model: EditorModel
+    /// 2 when a single column would be taller than the room beside the video.
+    var columns: Int = 1
     @State private var hovered: String?
 
-    private struct Item: Identifiable {
+    static let itemHeight: CGFloat = 34
+    static let separatorHeight: CGFloat = 9
+
+    /// The bar's height for a number of columns.
+    static func height(model: EditorModel, columns: Int) -> CGFloat {
+        let groups = AddBar(model: model).groups
+        let rows = groups.reduce(0) { $0 + ($1.count + columns - 1) / columns }
+        return CGFloat(rows) * itemHeight + CGFloat(max(0, groups.count - 1)) * separatorHeight + 4
+    }
+
+    fileprivate struct Item: Identifiable {
         let id: String
         let symbol: String
         let action: () -> Void
     }
 
-    private var groups: [[Item]] {
+    fileprivate var groups: [[Item]] {
         var g: [[Item]] = [
             [Item(id: "Text", symbol: "textformat") { model.addText() },
              Item(id: "Arrow", symbol: "arrow.up.right") { model.addArrow() },
@@ -34,24 +46,14 @@ struct AddBar: View {
         VStack(spacing: 0) {
             ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
                 if index > 0 {
-                    Rectangle().fill(Color.white.opacity(0.1)).frame(width: 18, height: 1).padding(.vertical, 4)
+                    Rectangle().fill(Color.white.opacity(0.1)).frame(width: 18 * CGFloat(columns), height: 1).padding(.vertical, 4)
                 }
-                ForEach(group) { item in
-                    Button(action: item.action) {
-                        symbolImage(item.symbol, size: 16)
-                            .foregroundStyle(Color.white.opacity(hovered == item.id ? 1 : 0.88))
-                            .frame(width: 28, height: 28)
-                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Color.white.opacity(hovered == item.id ? 0.08 : 0)))
-                            .frame(width: 36, height: 34)
-                            .contentShape(Rectangle())
+                ForEach(Array(stride(from: 0, to: group.count, by: columns)), id: \.self) { row in
+                    HStack(spacing: 0) {
+                        ForEach(group[row..<min(group.count, row + columns)]) { item in button(item) }
+                        // Keeps a short last row aligned to the left column.
+                        if group.count - row < columns { Color.clear.frame(width: 36, height: Self.itemHeight) }
                     }
-                    .buttonStyle(.plain)
-                    .onHover { inside in
-                        if inside { hovered = item.id } else if hovered == item.id { hovered = nil }
-                    }
-                    .tip("Add \(item.id.lowercased().replacingOccurrences(of: "…", with: "")) at the playhead", beside: true)
-                    .accessibilityLabel("Add \(item.id)")
                 }
             }
         }
@@ -60,6 +62,24 @@ struct AddBar: View {
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Add")
+    }
+
+    private func button(_ item: Item) -> some View {
+                    Button(action: item.action) {
+                        symbolImage(item.symbol, size: 16)
+                            .foregroundStyle(Color.white.opacity(hovered == item.id ? 1 : 0.88))
+                            .frame(width: 28, height: 28)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.white.opacity(hovered == item.id ? 0.08 : 0)))
+                            .frame(width: 36, height: Self.itemHeight)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { inside in
+                        if inside { hovered = item.id } else if hovered == item.id { hovered = nil }
+                    }
+                    .tip("Add \(item.id.lowercased().replacingOccurrences(of: "…", with: "")) at the playhead", beside: true)
+                    .accessibilityLabel("Add \(item.id)")
     }
 }
 
@@ -79,13 +99,18 @@ struct PreviewWithAddBar: View {
             let x: CGFloat = 12
             // A shadow only when it lies over the video.
             let overVideo = x + barSize.width > videoLeft
+            // The bar stays above the playback controls under the video; two columns when one
+            // would not fit.
+            let controls: CGFloat = 52
+            let room2 = geo.size.height - 2 * pad - controls
+            let columns = AddBar.height(model: model, columns: 1) > room2 ? 2 : 1
             ZStack(alignment: .topLeading) {
                 PreviewArea(model: model)
                     .padding(pad)
-                AddBar(model: model)
+                AddBar(model: model, columns: columns)
                     .background(GeometryReader { g in Color.clear.preference(key: AddBarSize.self, value: g.size) })
                     .shadow(color: .black.opacity(overVideo ? 0.45 : 0), radius: 10, y: 3)
-                    .offset(x: x, y: max(pad, (geo.size.height - barSize.height) / 2))
+                    .offset(x: x, y: max(pad, (geo.size.height - controls - barSize.height) / 2))
                     .zIndex(1)
             }
         }

@@ -93,6 +93,7 @@ enum TrackColor {
     static let annotation = Color(nsColor: .systemBlue)
     static let layout = Color(nsColor: .systemGreen)
     static let caption = Color(nsColor: .systemGray)
+    static let card = Color(nsColor: .systemPink)
     static let playhead = Theme.isGraphite ? Color(white: 0.92) : Color(nsColor: .systemRed)
     static let onPlayhead: Color = Theme.isGraphite ? .black : .white
 

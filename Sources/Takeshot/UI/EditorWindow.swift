@@ -107,7 +107,7 @@ private struct EditorContentView: View {
                         .padding(.horizontal, 14)
                         .padding(.bottom, 6)
                     EditorTimeline(model: model)
-                        .frame(height: 254 + EditorTimeline.annotationRowsHeight(model.project))
+                        .frame(height: 254 + EditorTimeline.extraRowsHeight(model.project))
                 }
                 .frame(minWidth: 620, maxWidth: .infinity)
                 .background(Theme.canvas)
@@ -206,12 +206,24 @@ private struct EditorContentView: View {
             if let raw = ProcessInfo.processInfo.environment["TAKESHOT_TEST_ADD_MASK"], let t = Double(raw) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { model.seek(to: t); model.addMask(kind: .blur) }
             }
+            // TAKESHOT_TEST_ADD_CARD=intro|outro: adds that card with a subtitle and selects it (playhead inside it).
+            if let raw = ProcessInfo.processInfo.environment["TAKESHOT_TEST_ADD_CARD"], let kind = TitleCardKind(rawValue: raw) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                    model.addCard(kind)
+                    model.updateStyle { if kind == .intro { $0.introSubtitle = "A short subtitle" } else { $0.outroSubtitle = "A short subtitle" } }
+                }
+            }
             // TAKESHOT_TEST_WINDOW_DRAG="x,y,dx,dy;…" (points from the window's top-left, in-app events): clicks
             // (no movement) or drags there one after the other, 4 s after opening.
             if let spec = ProcessInfo.processInfo.environment["TAKESHOT_TEST_WINDOW_DRAG"] {
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 4_000_000_000)
                     guard let window = NSApp.windows.filter({ $0.isVisible }).max(by: { $0.frame.width < $1.frame.width }) else { return }
+                    // TAKESHOT_TEST_WINDOW_SIZE=w,h applies here too, so drag points match a snapshot of that size.
+                    if let size = ProcessInfo.processInfo.environment["TAKESHOT_TEST_WINDOW_SIZE"]?.split(separator: ",").compactMap({ Double($0) }), size.count == 2 {
+                        window.setContentSize(NSSize(width: size[0], height: size[1]))
+                        try? await Task.sleep(nanoseconds: 800_000_000)
+                    }
                     // The window may stay in the background, where views ignore the first click: accept it here.
                     let yes: @convention(block) (AnyObject, NSEvent?) -> Bool = { _, _ in true }
                     if let m = class_getInstanceMethod(NSView.self, #selector(NSView.acceptsFirstMouse(for:))) {
@@ -234,7 +246,7 @@ private struct EditorContentView: View {
                             try? await Task.sleep(nanoseconds: 25_000_000)
                         }
                         try? await Task.sleep(nanoseconds: 500_000_000)
-                        NSLog("DRAGTEST: \(step) padding=\(model.project.style.padding) selection=\(String(describing: model.selection)) playing=\(model.isPlaying) tab=\(inspectorTab) annotations=\(model.project.annotations.map { String(format: "%@ %.3f,%.3f tail %.3f,%.3f size %.2f", $0.kind.rawValue, $0.x, $0.y, $0.tailX, $0.tailY, $0.size) })")
+                        NSLog("DRAGTEST: \(step) cardTitle=\(String(describing: model.project.style.titleCardTitlePlacement)) cardLogo=\(String(describing: model.project.style.titleCardLogoPlacement)) intro=\(model.project.style.introDuration) padding=\(model.project.style.padding) selection=\(String(describing: model.selection)) playing=\(model.isPlaying) tab=\(inspectorTab) annotations=\(model.project.annotations.map { String(format: "%@ %.3f,%.3f tail %.3f,%.3f size %.2f", $0.kind.rawValue, $0.x, $0.y, $0.tailX, $0.tailY, $0.size) })")
                     }
                 }
             }
@@ -469,6 +481,22 @@ private struct EditorContentView: View {
         if Theme.isGraphite { HStack(spacing: 4) { content() } } else { ControlGroup { content() } }
     }
 
+    private func editButtons(compact: Bool) -> some View {
+        HStack(spacing: 14) {
+            Button { model.splitAtPlayhead() } label: {
+                if compact { symbolImage("scissors") } else { Label("Split", symbol: "scissors") }
+            }
+            .keyboardShortcut("b", modifiers: .command)
+            .tip("Split at playhead (⌘B)")
+            Button { model.addZoom() } label: {
+                if compact { symbolImage("plus.magnifyingglass") } else { Label("Zoom", symbol: "plus.magnifyingglass") }
+            }
+            .keyboardShortcut("z", modifiers: [.option])
+            .tip("Add zoom at playhead (⌥Z)")
+        }
+        .fixedSize()
+    }
+
     private var transport: some View {
         HStack(spacing: 14) {
             Button { model.step(frames: -1) } label: { symbolImage("backward.frame.fill") }
@@ -487,6 +515,8 @@ private struct EditorContentView: View {
             Text("\(formatTime(model.playhead)) / \(formatTime(model.duration))")
                 .font(.system(.callout, design: .monospaced))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize()
 
             Toggle(isOn: $model.loopPlayback) { symbolImage("repeat") }
                 .onOffButton()
@@ -496,12 +526,11 @@ private struct EditorContentView: View {
 
             Spacer()
 
-            Button { model.splitAtPlayhead() } label: { Label("Split", symbol: "scissors") }
-                .keyboardShortcut("b", modifiers: .command)
-                .tip("Split at playhead (⌘B)")
-            Button { model.addZoom() } label: { Label("Zoom", symbol: "plus.magnifyingglass") }
-                .keyboardShortcut("z", modifiers: [.option])
-                .tip("Add zoom at playhead (⌥Z)")
+            // Icons only when the row is too narrow for the words.
+            ViewThatFits(in: .horizontal) {
+                editButtons(compact: false)
+                editButtons(compact: true)
+            }
 
             Button(role: .destructive) { deleteSelection() } label: { symbolImage("trash") }
                 .disabled(model.multiSelection.isEmpty)
@@ -544,6 +573,7 @@ struct PreviewArea: View {
             .onTapGesture { model.togglePlay() }
             // Over the tap above, so clicking an annotation selects it instead of playing.
             .overlay(AnnotationOverlay(model: model))
+            .overlay(CardOverlay(model: model))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

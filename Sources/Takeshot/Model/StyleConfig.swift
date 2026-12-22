@@ -324,11 +324,11 @@ struct StyleConfig: Codable, Equatable {
     /// Logo width as a fraction of the canvas's shorter side.
     var logoSize: Double = 0.14
     var logoOpacity: Double = 0.9
-    /// Title card shown over the first seconds (empty title and no logo: none).
+    /// Title card with its own time before the video (empty title and subtitle: none).
     var introTitle: String = ""
     var introSubtitle: String = ""
     var introDuration: Double = 3
-    /// Card shown over the last seconds.
+    /// Card with its own time after the video.
     var outroTitle: String = ""
     var outroSubtitle: String = ""
     var outroDuration: Double = 3
@@ -336,6 +336,16 @@ struct StyleConfig: Codable, Equatable {
     var titleCardTextHex: String = "FFFFFF"
     /// Show the logo on the title cards.
     var titleCardShowsLogo = true
+    /// Font family for the title cards (empty: the system font).
+    var brandFontName: String = ""
+    var titleCardBackground: TitleCardBackground = .color
+    var titleCardImagePath: String?
+    /// Plays from its start on each card (muted).
+    var titleCardVideoPath: String?
+    /// Where the logo, title and subtitle sit on the cards; nil: stacked in the centre.
+    var titleCardLogoPlacement: CardPlacement?
+    var titleCardTitlePlacement: CardPlacement?
+    var titleCardSubtitlePlacement: CardPlacement?
 
     // MARK: Audio
     var masterVolume: Double = 1

@@ -278,7 +278,8 @@ struct Project: Codable {
         CGRect(x: displayFrameX, y: displayFrameY, width: displayFrameWidth, height: displayFrameHeight)
     }
 
-    var clipMap: ClipMap { ClipMap(clips: clips) }
+    /// Includes the intro and outro cards' time before and after the clips.
+    var clipMap: ClipMap { ClipMap(clips: clips, lead: style.cardLength(.intro), tail: style.cardLength(.outro)) }
 
     /// Where the microphone audio lives and how it lines up with the screen.
     var micSource: (fileName: String, offset: Double)? {
@@ -319,6 +320,8 @@ struct Project: Codable {
 
 /// Maps between output (edited timeline) time and source (recording) time
 /// across the project's clips, accounting for cuts and per-clip speed.
+/// `lead`/`tail`: extra output time before the first clip and after the last
+/// (the intro and outro cards); there the first/last frame is held.
 struct ClipMap {
     struct Entry {
         let clip: Clip
@@ -328,16 +331,22 @@ struct ClipMap {
 
     let entries: [Entry]
     let outputDuration: Double
+    /// Where the clips start and end in output time (0 and `outputDuration` without cards).
+    let clipsStart: Double
+    let clipsEnd: Double
 
-    init(clips: [Clip]) {
-        var t = 0.0
+    init(clips: [Clip], lead: Double = 0, tail: Double = 0) {
+        var t = max(0, lead)
         var entries: [Entry] = []
         for clip in clips.sorted(by: { $0.sourceStart < $1.sourceStart }) where clip.sourceDuration > 0.001 {
             entries.append(Entry(clip: clip, outputStart: t))
             t += clip.outputDuration
         }
         self.entries = entries
-        self.outputDuration = t
+        // No clips: nothing to show the cards over, and nothing in the composition either.
+        self.clipsStart = entries.isEmpty ? 0 : max(0, lead)
+        self.clipsEnd = entries.isEmpty ? 0 : t
+        self.outputDuration = entries.isEmpty ? 0 : t + max(0, tail)
     }
 
     func entryIndex(atOutput t: Double) -> Int? {
@@ -373,29 +382,29 @@ struct ClipMap {
     func outputTimeClamped(atSource s: Double) -> Double {
         if let t = outputTime(atSource: s) { return t }
         for e in entries where s < e.clip.sourceStart { return e.outputStart }
-        return outputDuration
+        return clipsEnd
     }
 
     func clip(atSource s: Double) -> Clip? {
         entries.first { s >= $0.clip.sourceStart && s <= $0.clip.sourceEnd }?.clip
     }
 
-    /// Like `outputTimeClamped(atSource:)`, but times before the first clip are negative and
-    /// times after the last clip go past `outputDuration` (for zooms that reach outside the video).
+    /// Like `outputTimeClamped(atSource:)`, but times before the first clip come before `clipsStart` and
+    /// times after the last clip go past `clipsEnd` (for zooms that reach outside the video).
     func outputTimeExtended(atSource s: Double) -> Double {
         if let first = entries.first, s < first.clip.sourceStart {
-            return (s - first.clip.sourceStart) / first.clip.speed
+            return clipsStart + (s - first.clip.sourceStart) / first.clip.speed
         }
         if let last = entries.last, s > last.clip.sourceEnd {
-            return outputDuration + (s - last.clip.sourceEnd) / last.clip.speed
+            return clipsEnd + (s - last.clip.sourceEnd) / last.clip.speed
         }
         return outputTimeClamped(atSource: s)
     }
 
     /// Inverse of `outputTimeExtended(atSource:)`.
     func sourceTimeExtended(atOutput t: Double) -> Double {
-        if t < 0, let first = entries.first { return first.clip.sourceStart + t * first.clip.speed }
-        if t > outputDuration, let last = entries.last { return last.clip.sourceEnd + (t - outputDuration) * last.clip.speed }
+        if t < clipsStart, let first = entries.first { return first.clip.sourceStart + (t - clipsStart) * first.clip.speed }
+        if t > clipsEnd, let last = entries.last { return last.clip.sourceEnd + (t - clipsEnd) * last.clip.speed }
         return sourceTime(atOutput: t)
     }
 }

@@ -25,17 +25,21 @@ struct EditorTimeline: View {
     @State private var liveRanges: [EditorSelection: (start: Double, end: Double)] = [:]
     @State private var liveTrim: (id: UUID, start: Double, end: Double)?
     @State private var pendingCommit: (() -> Void)?
+    /// Live length of a card while its edge is dragged.
+    @State private var liveCard: (kind: TitleCardKind, length: Double)?
 
     /// Output/source time mapping for drawing: the project's clips, with a
-    /// clip being trimmed shown at its live edges.
+    /// clip being trimmed shown at its live edges, and a card being resized at its live length.
     private var displayMap: ClipMap {
-        guard let trim = liveTrim else { return model.project.clipMap }
+        guard liveTrim != nil || liveCard != nil else { return model.project.clipMap }
         var clips = model.project.clips
-        if let i = clips.firstIndex(where: { $0.id == trim.id }) {
+        if let trim = liveTrim, let i = clips.firstIndex(where: { $0.id == trim.id }) {
             clips[i].sourceStart = trim.start
             clips[i].sourceEnd = trim.end
         }
-        return ClipMap(clips: clips)
+        let style = model.project.style
+        func length(_ kind: TitleCardKind) -> Double { liveCard?.kind == kind ? liveCard!.length : style.cardLength(kind) }
+        return ClipMap(clips: clips, lead: length(.intro), tail: length(.outro))
     }
 
     /// Ends any drag: applies the previewed edit once, then drops the preview.
@@ -45,6 +49,7 @@ struct EditorTimeline: View {
         commit?()
         liveRanges = [:]
         liveTrim = nil
+        liveCard = nil
         dragOrigin = nil
         groupOrigins = [:]
     }
@@ -57,9 +62,11 @@ struct EditorTimeline: View {
     private let gutter: CGFloat = 12
     private static let annotationHeight: CGFloat = 24
 
-    /// Extra height for annotations: a row for each one shown at the same time (up to five).
-    static func annotationRowsHeight(_ project: Project) -> CGFloat {
-        CGFloat(Annotation.lanes(project.annotations).count) * (annotationHeight + 4)
+    /// Height of the rows that aren't always the same: annotations (a row for each one shown at
+    /// the same time, up to five), the camera layout row and the title card row.
+    static func extraRowsHeight(_ project: Project) -> CGFloat {
+        let layoutRow: CGFloat = project.hasCameraVideo || !project.layouts.isEmpty ? 28 + 4 : 0
+        return CGFloat(Annotation.lanes(project.annotations).count) * (annotationHeight + 4) + layoutRow + 28 + 4
     }
 
     var body: some View {
@@ -90,6 +97,7 @@ struct EditorTimeline: View {
                                     layoutTrack.frame(height: overlayHeight)
                                 }
                                 captionTrack.frame(height: captionHeight)
+                                cardTrack(width: width).frame(height: overlayHeight)
                             }
                             if let marquee {
                                 Rectangle()
@@ -426,6 +434,74 @@ struct EditorTimeline: View {
         }
     }
 
+    // MARK: - Title cards (output time: their own time before the first clip and after the last)
+
+    private func cardTrack(width: CGFloat) -> some View {
+        let style = model.project.style
+        return ZStack(alignment: .topLeading) {
+            RoundedRectangle(cornerRadius: 6, style: .continuous).fill(TrackColor.lane(TrackColor.card, 0.05))
+                .frame(width: width - gutter * 2 + 2)
+                .offset(x: gutter)
+                .allowsHitTesting(false)
+            ForEach(TitleCardKind.allCases, id: \.self) { kind in
+                if style.hasCard(kind) {
+                    cardBlock(kind)
+                } else {
+                    Button { model.addCard(kind) } label: {
+                        Label(kind == .intro ? "Intro" : "Outro", symbol: "plus").font(.system(size: 10, weight: .medium))
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .frame(height: overlayHeight)
+                    .tip(kind == .intro ? "Add a title card at the start" : "Add a title card at the end")
+                    .frame(width: 90, alignment: kind == .intro ? .leading : .trailing)
+                    .offset(x: kind == .intro ? gutter : width - gutter - 90)
+                }
+            }
+        }
+    }
+
+    private func cardBlock(_ kind: TitleCardKind) -> some View {
+        let style = model.project.style
+        let map = displayMap
+        let start = kind == .intro ? 0 : map.clipsEnd
+        let length = kind == .intro ? map.clipsStart : map.outputDuration - map.clipsEnd
+        let x0 = x(start), w = max(10, x(start + length) - x0)
+        let item = EditorSelection.card(kind)
+        let selected = model.isSelected(item)
+        let color = TrackColor.card
+        let title = style.cardTitle(kind).isEmpty ? style.cardSubtitle(kind) : style.cardTitle(kind)
+        func resize(_ dx: CGFloat) {
+            let origin = dragOrigin ?? (0, style.cardDuration(kind))
+            dragOrigin = origin
+            let v = min(max(0.5, origin.end + Double(dx) / pixelsPerSecond), 30)
+            liveCard = (kind, v)
+            pendingCommit = { model.setCardLength(kind, v) }
+        }
+        return ZStack(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 6, style: .continuous).fill(TrackColor.fill(color, selected: selected))
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(TrackColor.border(color, selected: selected), style: StrokeStyle(lineWidth: selected ? 2 : 1))
+            HStack(spacing: 4) {
+                symbolImage("textformat", size: 11).font(.system(size: 9)).foregroundStyle(TrackColor.icon(color, selected: selected))
+                Text(title).font(.system(size: 10, weight: .medium)).lineLimit(1)
+                Text(String(format: "%.1fs", length)).font(.system(size: 9, design: .monospaced)).opacity(0.7)
+            }
+            .foregroundStyle(TrackColor.text(selected: selected))
+            .padding(.horizontal, 10)
+            HStack {
+                Spacer()
+                edgeHandle(alignment: .trailing) { resize($0) }
+            }
+        }
+        .frame(width: w, height: overlayHeight)
+        .contentShape(Rectangle())
+        .onTapGesture { model.selectCard(kind) }
+        .help("\(kind.label): adds its own time \(kind == .intro ? "before" : "after") the video. Drag its right edge to change its length; edit it on the preview. ⌫ removes it.")
+        .offset(x: x0)
+    }
+
     /// A draggable/resizable block for a source-time range.
     /// `overhang`: the block may reach up to `ZoomRange.maxOverhang` seconds before the video
     /// starts or after it ends (zooms). Only the part inside the video is drawn; the label says
@@ -439,15 +515,15 @@ struct EditorTimeline: View {
         let map = displayMap
         let extra = overhang ? ZoomRange.maxOverhang : 0
         func out(_ s: Double) -> Double { overhang ? map.outputTimeExtended(atSource: s) : map.outputTimeClamped(atSource: s) }
-        let lead = max(0, -out(start)), tail = max(0, out(end) - map.outputDuration)
-        let x0 = x(max(0, out(start))), x1 = x(min(map.outputDuration, out(end)))
+        let lead = max(0, map.clipsStart - out(start)), tail = max(0, out(end) - map.clipsEnd)
+        let x0 = x(max(map.clipsStart, out(start))), x1 = x(min(map.clipsEnd, out(end)))
         let w = max(10, x1 - x0)
         func shifted(_ s: Double, by dx: CGFloat) -> Double {
-            let o = max(-extra, min(map.outputDuration + extra, out(s) + Double(dx) / pixelsPerSecond))
+            let o = max(map.clipsStart - extra, min(map.clipsEnd + extra, out(s) + Double(dx) / pixelsPerSecond))
             return overhang ? map.sourceTimeExtended(atOutput: o) : map.sourceTime(atOutput: o)
         }
-        let lowest = overhang ? map.sourceTimeExtended(atOutput: -extra) : 0
-        let highest = overhang ? map.sourceTimeExtended(atOutput: map.outputDuration + extra) : model.project.duration
+        let lowest = overhang ? map.sourceTimeExtended(atOutput: map.clipsStart - extra) : 0
+        let highest = overhang ? map.sourceTimeExtended(atOutput: map.clipsEnd + extra) : model.project.duration
         return ZStack(alignment: .leading) {
             UnevenRoundedRectangle(cornerRadii: .init(topLeading: lead > 0 ? 0 : 6, bottomLeading: lead > 0 ? 0 : 6,
                                                       bottomTrailing: tail > 0 ? 0 : 6, topTrailing: tail > 0 ? 0 : 6), style: .continuous)
