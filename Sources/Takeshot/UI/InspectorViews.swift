@@ -412,11 +412,13 @@ private struct FrameInspector: View {
                 RectEditorView(image: frame, aspect: aspect, rect: Binding(
                     get: { typedCrop ?? style.cropRect },
                     set: { r in model.updateStyle("crop") { $0.cropRect = r } }
-                ), commitWhileDragging: false, lockAspect: lockRatio, onDraft: { liveCrop = $0 })
+                ), commitWhileDragging: false, lockAspect: lockRatio, onDraft: { liveCrop = $0; model.previewCrop($0) })
                 // While a side or corner is dragged the numbers follow the box live.
-                // Typing (or ↑/↓) in them moves the box at once; the video is rebuilt when the number is applied.
+                // Typing (or ↑/↓) in them moves the box at once and the main preview with it; the project
+                // changes when the number is applied.
                 CropPixelFields(rect: liveCrop ?? style.cropRect, size: model.renderState.recordingSize, lockRatio: lockRatio,
-                                onDraft: { typedCrop = $0 }) { r in
+                                onDraft: { typedCrop = $0; if $0 == nil { model.previewCrop(nil) } },
+                                onPreview: { model.previewCrop($0) }) { r in
                     model.updateStyle("crop") { $0.cropRect = r }
                 }
                 HStack {
@@ -1298,6 +1300,8 @@ struct CropPixelFields: View {
     var lockRatio = false
     /// The crop being typed (not applied yet), for the box above to show; nil when there is none.
     var onDraft: ((CGRect?) -> Void)? = nil
+    /// The crop being typed, for the main preview.
+    var onPreview: ((CGRect) -> Void)? = nil
     let onChange: (CGRect) -> Void
 
     static let ratios: [(title: String, value: CGFloat)] = [
@@ -1361,7 +1365,8 @@ struct CropPixelFields: View {
     private func field(_ label: String, _ value: Int, draft: @escaping (Int) -> CGRect?, _ commit: @escaping (Int) -> Void) -> some View {
         HStack(spacing: 4) {
             Text(label).foregroundStyle(.secondary).frame(width: 14, alignment: .leading)
-            CropPixelField(label: label, value: value, onDraft: { n in onDraft?(n.flatMap(draft)) }, commit: commit)
+            CropPixelField(label: label, value: value, onDraft: { n in onDraft?(n.flatMap(draft)) },
+                           onPreview: { n in if let r = draft(n) { onPreview?(r) } }, commit: commit)
             Text("px").foregroundStyle(.secondary)
         }
     }
@@ -1378,21 +1383,18 @@ struct CropPixelField: View {
     let label: String
     let value: Int
     var onDraft: ((Int?) -> Void)? = nil
+    /// The same number for the main preview: at once with ↑/↓, after a short pause while typing, so a
+    /// half-typed one ("1" on the way to "1920") isn't shown there.
+    var onPreview: ((Int) -> Void)? = nil
     let commit: (Int) -> Void
     @State private var text = ""
     @FocusState private var focused: Bool
     @State private var pending = PendingCommit()
+    @State private var pendingPreview = PendingCommit()
+    /// Goes up when a number is applied, to show the value as it was kept (it may be limited).
+    @State private var applied = 0
 
-    final class PendingCommit {
-        var work: DispatchWorkItem?
-        func schedule(after seconds: Double, _ action: @escaping () -> Void) {
-            work?.cancel()
-            let item = DispatchWorkItem(block: action)
-            work = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
-        }
-        func cancel() { work?.cancel(); work = nil }
-    }
+    private struct Shown: Equatable { let value: Int, applied: Int }
 
     private var typed: Int? { Int(text.filter(\.isNumber)) }
 
@@ -1405,19 +1407,25 @@ struct CropPixelField: View {
             .focused($focused)
             .onAppear { text = String(value) }
             // Follows outside changes (dragging the crop box, Ratio presets) even while focused:
-            // typing only applies on Return or leaving the field, so it never moves `value` itself.
-            .onChange(of: value) { v in text = String(v) }
+            // typing only applies on Return or leaving the field, so it never moves `value` itself. The number
+            // comes with the change, since `value` in this closure can still be the old one.
+            .onChange(of: Shown(value: value, applied: applied)) { new in text = String(new.value) }
             // A draft only while the text differs from the applied value: text set from outside
             // (a drag, undo) equals the value and clears it.
             .onChange(of: text) { _ in
                 guard focused else { return }
-                if let n = typed, n != value { onDraft?(n) } else { onDraft?(nil) }
+                pendingPreview.cancel()
+                if let n = typed, n != value {
+                    onDraft?(n)
+                    pendingPreview.schedule(after: 0.35) { onPreview?(n) }
+                } else { onDraft?(nil) }
             }
             .onChange(of: focused) { f in if !f { apply() } }
             .onSubmit { apply() }
             .arrowKeySteps(active: focused) { direction, flags in
                 let n = max(0, (typed ?? value) + direction * (flags.contains(.shift) ? 10 : 1))
                 text = String(n)
+                onPreview?(n)
                 pending.schedule(after: 0.6) { apply() }
             }
             .help("Type a number and press Return, or use ↑/↓ (⇧ for 10)")
@@ -1425,7 +1433,8 @@ struct CropPixelField: View {
 
     private func apply() {
         pending.cancel()
-        if let n = typed, n != value { commit(n) } else { text = String(value) }
+        pendingPreview.cancel()
+        if let n = typed, n != value { commit(n); applied += 1 } else { text = String(value) }
         onDraft?(nil)
     }
 }

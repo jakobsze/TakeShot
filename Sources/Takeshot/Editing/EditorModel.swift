@@ -208,6 +208,11 @@ final class EditorModel: ObservableObject {
     private func refreshFrame() {
         guard let item = player.currentItem,
               let composition = item.videoComposition?.mutableCopy() as? AVMutableVideoComposition else { return }
+        // The crop decides the picture's shape with the Auto ratio; only the size to draw at changes
+        // then, not the composition.
+        let canvas = box.state.canvasSize(shortSide: AppSettings.shared.previewQuality.shortSide)
+        if composition.renderSize != canvas { composition.renderSize = canvas }
+        if previewCanvas != canvas { previewCanvas = canvas }
         item.videoComposition = composition
         if !isPlaying {
             player.seek(to: CompositionBuilder.time(hoverTime ?? playhead), toleranceBefore: .zero, toleranceAfter: .zero)
@@ -266,6 +271,46 @@ final class EditorModel: ObservableObject {
             Task { await rebuildComposition(using: next) }
         } else {
             rebuildRenderState(using: next)
+        }
+    }
+
+    // MARK: Crop preview
+
+    private var cropDraft: CGRect?
+    private var isPreviewingCrop = false
+
+    /// Shows a crop that isn't applied yet (a drag of the crop box, a number being typed) on the main
+    /// preview, without changing the project; nil goes back to the project's own. One frame at a time,
+    /// always the newest crop, so a fast drag doesn't queue up.
+    func previewCrop(_ rect: CGRect?) {
+        guard let rect else {
+            let shown = cropDraft != nil || box.state.project.style.cropRect != project.style.cropRect
+            cropDraft = nil
+            if shown { rebuildRenderState() }
+            return
+        }
+        cropDraft = rect
+        guard !isPreviewingCrop else { return }
+        isPreviewingCrop = true
+        Task { [weak self] in
+            while let self, let crop = self.cropDraft, crop != self.box.state.project.style.cropRect {
+                var next = self.project
+                next.style.cropRect = crop
+                self.stateGeneration += 1
+                let generation = self.stateGeneration, project = next
+                let folder = self.folder, events = self.events, log = self.cursorLog, images = self.cursorImages, arrow = self.defaultArrow, size = self.recordingSize
+                let state = await Task.detached(priority: .userInitiated) {
+                    RenderState(project: project, folder: folder, events: events, cursorLog: log, cursorImages: images, defaultArrow: arrow, recordingSize: size)
+                }.value
+                // Something newer (the crop was applied, an undo) is being drawn instead.
+                guard generation == self.stateGeneration, self.cropDraft != nil else { continue }
+                self.box.state = state
+                self.refreshFrame()
+                if !self.isPlaying {
+                    await self.player.seek(to: CompositionBuilder.time(self.hoverTime ?? self.playhead), toleranceBefore: .zero, toleranceAfter: .zero)
+                }
+            }
+            self?.isPreviewingCrop = false
         }
     }
 
@@ -333,7 +378,7 @@ final class EditorModel: ObservableObject {
         let cardVideoChanged = sa.cardLength(.intro) != sb.cardLength(.intro) || sa.cardLength(.outro) != sb.cardLength(.outro)
             || sa.titleCardVideo != sb.titleCardVideo
         return a.clips != b.clips || videoBackgroundChanged || cardVideoChanged
-            || sa.aspectRatio != sb.aspectRatio || sa.cropRect != sb.cropRect
+            || sa.aspectRatio != sb.aspectRatio
             || sa.customWidth != sb.customWidth || sa.customHeight != sb.customHeight
             || sa.masterVolume != sb.masterVolume || sa.microphoneVolume != sb.microphoneVolume || sa.systemAudioVolume != sb.systemAudioVolume
             || sa.muteMicrophone != sb.muteMicrophone || sa.muteSystemAudio != sb.muteSystemAudio || sa.improveMicrophone != sb.improveMicrophone
@@ -381,6 +426,9 @@ final class EditorModel: ObservableObject {
             let built = try await CompositionBuilder.build(state: state, box: box, renderSize: canvas, fps: 60)
             guard generation == compositionGeneration else { return }
             let item = AVPlayerItem(asset: built.composition)
+            // The crop may have changed while this was being built (that doesn't start a new build).
+            let canvas = box.state.canvasSize(shortSide: quality.shortSide)
+            built.videoComposition.renderSize = canvas
             item.videoComposition = built.videoComposition
             item.audioMix = built.audioMix
             item.audioTimePitchAlgorithm = .spectral

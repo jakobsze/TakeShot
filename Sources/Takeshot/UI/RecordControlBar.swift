@@ -208,7 +208,8 @@ final class RecorderViewModel: ObservableObject {
     }
 
     func pickArea(startImmediately: Bool = false) {
-        AreaSelectionOverlay.present { [weak self] result in
+        let last = selectedAreaDisplay.flatMap { d in selectedAreaRect.map { (d.displayID, $0) } }
+        AreaSelectionOverlay.present(initial: last, confirmTitle: startImmediately ? "Record This Area" : "Use This Area") { [weak self] result in
             guard let self, let (display, rect) = result else { return }
             self.selectedAreaDisplay = display
             self.selectedAreaRect = rect
@@ -552,7 +553,8 @@ struct RecordControlBar: View {
                     case .toggleRecording:
                         if recorder.isRecording || recorder.canStartRecording { recorder.toggleRecording() }
                     case .togglePause: recorder.togglePause()
-                    case .cancel: recorder.cancelRecording()
+                    case .cancelRecording: recorder.cancelRecording()
+                    case .split, .addZoom, .export: break
                     }
                 }
                 URLCommands.handler = { command, params in
@@ -670,7 +672,8 @@ struct RecordControlBar: View {
             if recorder.sourceMode == .area, let r = recorder.selectedAreaRect { origin = CGPoint(x: display.frame.minX + r.minX + 100, y: display.frame.minY + r.minY + 100) }
             if recorder.sourceMode == .window, let w = recorder.windows.first(where: { $0.windowID == recorder.selectedWindowID }) ?? recorder.windows.first { origin = CGPoint(x: w.frame.midX - 120, y: w.frame.midY) }
         }
-        for i in 0..<50 {
+        // TAKESHOT_TEST_NO_MOVES=1 leaves the pointer alone.
+        for i in 0..<(env["TAKESHOT_TEST_NO_MOVES"] == "1" ? 0 : 50) {
             let p = CGPoint(x: origin.x + CGFloat(i) * 5, y: origin.y + CGFloat(i % 10) * 4)
             CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
             try? await Task.sleep(nanoseconds: 25_000_000)
@@ -973,7 +976,7 @@ struct RecordControlBar: View {
         }
         .buttonStyle(.plain)
         .sourceHighlight(isSelected)
-        .tip(isSelected ? "Selected area — click to reselect" : "Drag to select a region to record")
+        .tip(isSelected ? "Selected area — click to change it" : "Select an area to record, or type its exact size")
     }
 
     @ViewBuilder

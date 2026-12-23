@@ -297,7 +297,7 @@ struct SettingsView: View {
                 .tabItem { Label("Recording", symbol: "record.circle") }
             NewProjectSettingsTab()
                 .tabItem { Label("New Projects", symbol: "doc.badge.plus") }
-            ShortcutsSettingsTab()
+            ShortcutsSettingsTab(store: .shared)
                 .tabItem { Label("Shortcuts", symbol: "keyboard") }
             AccountsSettingsTab()
                 .tabItem { Label("Accounts", symbol: "person.crop.circle") }
@@ -410,22 +410,26 @@ private struct NewProjectSettingsTab: View {
     }
 }
 
-private struct ShortcutsSettingsTab: View {
+struct ShortcutsSettingsTab: View {
+    @ObservedObject var store: ShortcutStore
+
     var body: some View {
         Form {
             Section("Anywhere") {
-                LabeledContent("Start / stop recording") { Text("⌥⇧⌘R").monospaced() }
-                LabeledContent("Pause / resume recording") { Text("⌥⇧⌘P").monospaced() }
-                LabeledContent("Cancel recording") { Text("⌥⇧⌘X").monospaced() }
+                ForEach(ShortcutAction.global) { ShortcutRow(action: $0, store: store) }
             }
             Section("Editor") {
+                ForEach(ShortcutAction.editor) { ShortcutRow(action: $0, store: store) }
                 LabeledContent("Play / pause") { Text("Space").monospaced() }
-                LabeledContent("Split at playhead") { Text("⌘B").monospaced() }
-                LabeledContent("Add zoom") { Text("⌥Z").monospaced() }
                 LabeledContent("Delete selection") { Text("⌫").monospaced() }
                 LabeledContent("Previous / next frame") { Text("← →").monospaced() }
                 LabeledContent("Undo / redo") { Text("⌘Z  ⇧⌘Z").monospaced() }
-                LabeledContent("Export") { Text("⌘E").monospaced() }
+            }
+            Section {
+                Button("Reset all shortcuts") { store.resetAll() }.disabled(store.changes.isEmpty)
+            } footer: {
+                Text("Click a shortcut and press the new keys. Space, ⌫, the arrows and undo can't be changed.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Automation") {
                 Text("Open these links from Shortcuts (Open URLs), a launcher or Terminal (open takeshot://record):")
@@ -443,7 +447,8 @@ private struct ShortcutsSettingsTab: View {
         }
         .formStyle(.grouped)
         .panelForm()
-        .frame(height: 440)
+        .frame(height: 560)
+        .onDisappear { store.recording = nil }
     }
 }
 

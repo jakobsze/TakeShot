@@ -86,8 +86,8 @@ private struct EditorContentView: View {
     @State private var showExport = false
     @State private var inspectorTab: InspectorTab = .background
     @State private var didAutoExport = false
-    @State private var editingName = false
-    @State private var nameDraft = ""
+    @ObservedObject private var shortcuts = ShortcutStore.shared
+    @Environment(\.openWindow) private var openWindow
     @State private var presetNameDraft = ""
     @State private var showSavePreset = false
     /// Dev hook: TAKESHOT_TEST_CUSTOM_SIZE=1 opens the Custom size dialog with the editor.
@@ -119,7 +119,7 @@ private struct EditorContentView: View {
         }
         .frame(minWidth: 1080, minHeight: 700)
         .navigationTitle(model.project.name)
-        .navigationSubtitle(formatTime(model.duration, tenths: false))
+        .background(HiddenWindowTitle())
         .toolbar { editorToolbar }
         .flatTitleBar()
         .sheet(isPresented: $showExport) {
@@ -213,6 +213,9 @@ private struct EditorContentView: View {
                     model.updateStyle { if kind == .intro { $0.introSubtitle = "A short subtitle" } else { $0.outroSubtitle = "A short subtitle" } }
                 }
             }
+            // TAKESHOT_TEST_WINDOW_DRAG also takes "keys:1.2<return>" (types into the focused field; <all> selects its
+            // text, <up> <down> <esc> <tab>), "wait:0.3" and "seek:2" as steps. TAKESHOT_TEST_PREVIEW_FRAMES=<folder>
+            // saves the frame the main preview shows after every step.
             // TAKESHOT_TEST_WINDOW_DRAG="x,y,dx,dy;…" (points from the window's top-left, in-app events): clicks
             // (no movement) or drags there one after the other, 4 s after opening.
             if let spec = ProcessInfo.processInfo.environment["TAKESHOT_TEST_WINDOW_DRAG"] {
@@ -233,7 +236,11 @@ private struct EditorContentView: View {
                             views += v.subviews
                         }
                     }
-                    for step in spec.split(separator: ";") {
+                    for (index, step) in spec.split(separator: ";").enumerated() {
+                        if await EditorTestSteps.run(String(step), window: window, model: model) {
+                            await EditorTestSteps.report(index, step: String(step), model: model)
+                            continue
+                        }
                         let v = step.split(separator: ",").compactMap { Double($0) }
                         guard v.count == 4 else { continue }
                         let moves = v[2] == 0 && v[3] == 0 ? 0 : 20
@@ -244,9 +251,12 @@ private struct EditorContentView: View {
                                                           timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                                                           context: nil, eventNumber: 0, clickCount: 1, pressure: 1) { window.sendEvent(e) }
                             try? await Task.sleep(nanoseconds: 25_000_000)
+                            // Half way, still holding: what does the preview show now?
+                            if moves > 0, i == moves / 2 { await EditorTestSteps.report(100 + index, step: "holding \(step)", model: model) }
                         }
                         try? await Task.sleep(nanoseconds: 500_000_000)
                         NSLog("DRAGTEST: \(step) cardTitle=\(String(describing: model.project.style.titleCardTitlePlacement)) cardLogo=\(String(describing: model.project.style.titleCardLogoPlacement)) intro=\(model.project.style.introDuration) padding=\(model.project.style.padding) selection=\(String(describing: model.selection)) playing=\(model.isPlaying) tab=\(inspectorTab) annotations=\(model.project.annotations.map { String(format: "%@ %.3f,%.3f tail %.3f,%.3f size %.2f", $0.kind.rawValue, $0.x, $0.y, $0.tailX, $0.tailY, $0.size) })")
+                        await EditorTestSteps.report(index, step: String(step), model: model)
                     }
                 }
             }
@@ -303,11 +313,6 @@ private struct EditorContentView: View {
         } message: {
             Text("Saves every style setting (background, frame, cursor, camera, audio…) so you can reuse it.")
         }
-        .alert("Rename project", isPresented: $editingName) {
-            TextField("Name", text: $nameDraft)
-            Button("Rename") { model.rename(nameDraft) }
-            Button("Cancel", role: .cancel) {}
-        }
     }
 
     @ViewBuilder
@@ -347,16 +352,16 @@ private struct EditorContentView: View {
     @ToolbarContentBuilder
     private var editorToolbar: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
-            Button {
-                nameDraft = model.project.name
-                editingName = true
-            } label: {
-                Label("Rename", symbol: "pencil")
-            }
-            .toolbarButton()
-            .tip("Rename project")
+            Button { openWindow(id: "projects") } label: { Label("Recordings", symbol: "folder") }
+                .toolbarButton()
+                .tip("All recordings")
         }
         .flatItems()
+        ToolbarItem(placement: .navigation) { ProjectTitle(model: model) }
+            .flatItems()
+        // The system's own title pushed the rest to the right edge; without it this does.
+        ToolbarItem(placement: .principal) { Spacer() }
+            .flatItems()
         ToolbarItemGroup(placement: .primaryAction) {
             toolbarPair {
                 Button { model.undo() } label: { Label("Undo", symbol: "arrow.uturn.backward") }
@@ -463,8 +468,8 @@ private struct EditorContentView: View {
             }
             .prominentButton()
             .controlSize(.regular)
-            .keyboardShortcut("e", modifiers: .command)
-            .tip("Export (⌘E)")
+            .keyboardShortcut(shortcuts.combo(.export)?.swiftUI)
+            .tip("Export\(shortcuts.hint(.export))")
         }
         .flatItems()
         // Last, so it sits at the far right of the toolbar. A native button like
@@ -486,13 +491,13 @@ private struct EditorContentView: View {
             Button { model.splitAtPlayhead() } label: {
                 if compact { symbolImage("scissors") } else { Label("Split", symbol: "scissors") }
             }
-            .keyboardShortcut("b", modifiers: .command)
-            .tip("Split at playhead (⌘B)")
+            .keyboardShortcut(shortcuts.combo(.split)?.swiftUI)
+            .tip("Split at playhead\(shortcuts.hint(.split))")
             Button { model.addZoom() } label: {
                 if compact { symbolImage("plus.magnifyingglass") } else { Label("Zoom", symbol: "plus.magnifyingglass") }
             }
-            .keyboardShortcut("z", modifiers: [.option])
-            .tip("Add zoom at playhead (⌥Z)")
+            .keyboardShortcut(shortcuts.combo(.addZoom)?.swiftUI)
+            .tip("Add zoom at playhead\(shortcuts.hint(.addZoom))")
         }
         .fixedSize()
     }

@@ -122,6 +122,7 @@ enum RecordingWidget {
 
 private struct RecordingWidgetView: View {
     @ObservedObject var recorder: RecorderViewModel
+    @ObservedObject private var shortcuts = ShortcutStore.shared
     var vertical = false
     @State private var pulse = false
 
@@ -141,14 +142,14 @@ private struct RecordingWidgetView: View {
                 .minimumScaleFactor(0.7)
                 .frame(width: 48, alignment: vertical ? .center : .leading)
             if !vertical { Spacer(minLength: 0) }
-            widgetButton(recorder.isPaused ? "play.fill" : "pause.fill", help: recorder.isPaused ? "Resume (⌥⇧⌘P)" : "Pause (⌥⇧⌘P)") { recorder.togglePause() }
+            widgetButton(recorder.isPaused ? "play.fill" : "pause.fill", help: (recorder.isPaused ? "Resume" : "Pause") + shortcuts.hint(.togglePause)) { recorder.togglePause() }
             widgetButton("arrow.counterclockwise", help: "Restart recording") { recorder.restartRecording() }
-            widgetButton("trash", help: "Cancel and discard (⌥⇧⌘X)") { recorder.cancelRecording() }
+            widgetButton("trash", help: "Cancel and discard" + shortcuts.hint(.cancelRecording)) { recorder.cancelRecording() }
             Button { recorder.toggleRecording() } label: {
                 RecordGlyph(stop: true, outer: Theme.record, inner: .white)
             }
             .buttonStyle(.plain)
-            .help("Stop recording (⌥⇧⌘R)")
+            .help("Stop recording" + shortcuts.hint(.toggleRecording))
         }
         .padding(vertical ? .vertical : .horizontal, 14)
         .frame(width: vertical ? 60 : 286, height: vertical ? nil : 50)
@@ -222,21 +223,15 @@ private final class CameraPreviewNSView: NSView {
 
 // MARK: - Global hotkeys
 
-/// System-wide shortcuts via Carbon's RegisterEventHotKey (no extra
-/// permission needed): ⌥⇧⌘R start/stop, ⌥⇧⌘P pause/resume, ⌥⇧⌘X cancel.
+/// System-wide shortcuts via Carbon's RegisterEventHotKey (no extra permission needed), with the
+/// keys from `ShortcutStore` (default ⌥⇧⌘R start/stop, ⌥⇧⌘P pause/resume, ⌥⇧⌘X cancel).
 @MainActor
 enum GlobalHotKeys {
-    enum Action: UInt32 {
-        case toggleRecording = 1
-        case togglePause = 2
-        case cancel = 3
-    }
-
-    private static var handler: ((Action) -> Void)?
+    private static var handler: ((ShortcutAction) -> Void)?
     private static var refs: [EventHotKeyRef] = []
     private static var installed = false
 
-    static func register(_ handler: @escaping (Action) -> Void) {
+    static func register(_ handler: @escaping (ShortcutAction) -> Void) {
         self.handler = handler
         guard !installed else { return }
         installed = true
@@ -244,20 +239,35 @@ enum GlobalHotKeys {
         InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
             var id = EventHotKeyID()
             GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
-            if let action = GlobalHotKeys.Action(rawValue: id.id) {
-                DispatchQueue.main.async { MainActor.assumeIsolated { GlobalHotKeys.handler?(action) } }
+            let index = Int(id.id) - 1
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if ShortcutAction.global.indices.contains(index) { GlobalHotKeys.handler?(ShortcutAction.global[index]) }
+                }
             }
             return noErr
         }, 1, &spec, nil, nil)
+        ShortcutStore.shared.onChange = { refresh() }
+        refresh()
+    }
 
-        let mods = UInt32(cmdKey | optionKey | shiftKey)
-        let keys: [(Action, Int)] = [(.toggleRecording, kVK_ANSI_R), (.togglePause, kVK_ANSI_P), (.cancel, kVK_ANSI_X)]
-        for (action, key) in keys {
+    /// Registers the current keys; none while a new shortcut is being typed in Settings.
+    static func refresh() {
+        refs.forEach { UnregisterEventHotKey($0) }
+        refs = []
+        let store = ShortcutStore.shared
+        guard store.recording == nil else { return }
+        var refused = Set<ShortcutAction>()
+        for (i, action) in ShortcutAction.global.enumerated() {
+            guard let combo = store.combo(action) else { continue }
             var ref: EventHotKeyRef?
-            let id = EventHotKeyID(signature: OSType(0x5353_4C54), id: action.rawValue)
-            if RegisterEventHotKey(UInt32(key), mods, id, GetApplicationEventTarget(), 0, &ref) == noErr, let ref {
+            let id = EventHotKeyID(signature: OSType(0x5353_4C54), id: UInt32(i + 1))
+            if RegisterEventHotKey(UInt32(combo.keyCode), combo.carbonModifiers, id, GetApplicationEventTarget(), 0, &ref) == noErr, let ref {
                 refs.append(ref)
+            } else {
+                refused.insert(action)
             }
         }
+        if store.refused != refused { store.refused = refused }
     }
 }

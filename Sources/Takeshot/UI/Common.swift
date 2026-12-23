@@ -67,9 +67,23 @@ private struct ValueFieldBox: ViewModifier {
     }
 }
 
+/// Runs an action after a pause; scheduling again replaces the one still waiting.
+final class PendingCommit {
+    private var work: DispatchWorkItem?
+    /// Set by the owner when its own action causes the next change.
+    var justApplied = false
+    func schedule(after seconds: Double, _ action: @escaping () -> Void) {
+        work?.cancel()
+        let item = DispatchWorkItem(block: action)
+        work = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+    func cancel() { work?.cancel(); work = nil }
+}
+
 /// The number next to a slider, editable by typing. Shows the formatted value
-/// ("1.0x", "45°") until clicked; Return or clicking away applies the typed
-/// number, limited to the slider's range. Escape restores the current value.
+/// ("1.0x", "45°") until clicked. A typed number is applied after a short pause, on Return or
+/// on clicking away, limited to the slider's range. Escape restores the value from before typing.
 struct ValueField: View {
     let label: String
     @Binding var value: Double
@@ -79,8 +93,16 @@ struct ValueField: View {
 
     @State private var text = ""
     @FocusState private var focused: Bool
+    /// The value when typing began, for Escape.
+    @State private var original: Double?
+    /// Goes up when a number is applied, to show the value as the editor kept it.
+    @State private var applied = 0
+    @State private var pending = PendingCommit()
 
-    private var formatted: String { String(format: format, value) + suffix }
+    private struct Shown: Equatable { let value: Double, applied: Int }
+
+    private func string(_ v: Double) -> String { String(format: format, v) + suffix }
+    private var formatted: String { string(value) }
 
     var body: some View {
         TextField(label, text: $text)
@@ -91,16 +113,40 @@ struct ValueField: View {
             .frame(width: 58)
             .focused($focused)
             .onAppear { text = formatted }
-            .onChange(of: value) { _ in if !focused { text = formatted } }
-            .onChange(of: focused) { isFocused in if !isFocused { commit() } }
+            // The new number comes with the change: this closure can still hold the binding from
+            // before it, whose `value` is the old one. While typing, only a change from elsewhere
+            // (undo) replaces the text, or leaving the field would put the undone number back.
+            .onChange(of: Shown(value: value, applied: applied)) { new in
+                if !focused { text = string(new.value) }
+            }
+            .onChange(of: value) { v in
+                if focused, !pending.justApplied { text = string(v) }
+                pending.justApplied = false
+            }
+            .onChange(of: focused) { isFocused in
+                if isFocused { original = value } else { commit() }
+            }
+            // The preview follows a typed number after a short pause, before Return. Numbers outside
+            // the range wait ("1" on the way to "1.2").
+            .onChange(of: text) { typed in
+                pending.cancel()
+                guard focused, typed != formatted, let n = Self.number(in: typed), range.contains(n) else { return }
+                pending.schedule(after: 0.4) { pending.justApplied = true; value = n }
+            }
             // Leave the field after Return so editor shortcuts (Space, arrows) work again.
             .onSubmit { commit(); focused = false }
-            .onExitCommand { text = formatted; focused = false }
+            .onExitCommand {
+                pending.cancel()
+                let v = original ?? value
+                if v != value { value = v }
+                text = string(v)
+                focused = false
+            }
             // ↑/↓ step the value and apply it at once (⇧ ×10). Quick presses share one
             // undo step: the editor coalesces changes to the same setting within a second.
             .arrowKeySteps(active: focused) { direction, flags in step(direction, flags) }
             .accessibilityLabel("\(label) value")
-            .help("Type a value between \(String(format: format, range.lowerBound))\(suffix) and \(String(format: format, range.upperBound))\(suffix). ↑/↓ change it (⇧ ×10).")
+            .help("Type a value between \(string(range.lowerBound)) and \(string(range.upperBound)). ↑/↓ change it (⇧ ×10).")
     }
 
     /// One arrow-key step: the smallest change the field shows ("%.1f" → 0.1; ⇧ ten of them),
@@ -115,7 +161,7 @@ struct ValueField: View {
         let stepped = ((base + Double(direction) * size) / unit).rounded() * unit
         let clamped = min(max(stepped, range.lowerBound), range.upperBound)
         if clamped != value { value = clamped }
-        text = String(format: format, clamped) + suffix
+        text = string(clamped)
     }
 
     /// 10^-decimals of a printf format such as "%.2f" or "%.1fx"; 1 for "%.0f" or no decimals.
@@ -125,12 +171,17 @@ struct ValueField: View {
         return pow(10, -Double(digits))
     }
 
+    /// Applies what is typed. It runs twice on Return (submit, then losing focus), and right after
+    /// setting it `value` can still read the old number (the zoom's binding holds a copy), so the text
+    /// must come from the typed number: showing `value` here made the second run put the old one back.
     private func commit() {
-        if let typed = Self.number(in: text) {
-            let clamped = min(max(typed, range.lowerBound), range.upperBound)
-            if clamped != value { value = clamped }
-        }
-        text = formatted
+        pending.cancel()
+        guard text != formatted else { return }
+        guard let typed = Self.number(in: text) else { text = formatted; return }
+        let clamped = min(max(typed, range.lowerBound), range.upperBound)
+        text = string(clamped)
+        if clamped != value { value = clamped }
+        applied += 1
     }
 
     /// The first number in the text, accepting "1,5" as well as "1.5" and
@@ -261,8 +312,8 @@ struct RectEditorView: View {
     @Binding var rect: CGRect
     var tint: Color = Theme.accent
     var dimOutside = true
-    /// Off for the crop: every crop change rebuilds the video composition, so while dragging the
-    /// box is drawn from a local draft and the binding is set once, on release.
+    /// Off for the crop: while dragging, the box is drawn from a local draft and the binding is set
+    /// once, on release (one undo step); the main preview follows `onDraft`.
     var commitWhileDragging = true
     /// Keep the rect's current shape on every drag (corners and edges), as if ⇧ were held.
     var lockAspect = false

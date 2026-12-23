@@ -158,7 +158,9 @@ final class ScreenCaptureEngine: NSObject {
             filter = await displayFilter(display, hideDesktopIcons: recording.hideDesktopIcons)
             filterDisplay = display
             filterHidesDesktopIcons = recording.hideDesktopIcons
-            (pixelWidth, pixelHeight) = Self.cappedSize(width: max(2, Int(rect.width) * 2), height: max(2, Int(rect.height) * 2), maxDimension: maxDimension)
+            // The screen's own pixels, so a size typed in the area picker is the video's size.
+            let scale = CGFloat(filter.pointPixelScale)
+            (pixelWidth, pixelHeight) = Self.cappedSize(width: max(2, Int((rect.width * scale).rounded())), height: max(2, Int((rect.height * scale).rounded())), maxDimension: maxDimension)
             areaSourceRect = rect
         }
 

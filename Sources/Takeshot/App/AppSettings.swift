@@ -142,7 +142,12 @@ final class AppSettings: ObservableObject {
 
     private var lastStyleURL: URL { PresetStore.supportFolder.appendingPathComponent("last-style.json") }
 
+    /// A test run (any TAKESHOT_… variable set). Its projects are throwaway, so their style must
+    /// never become the one new recordings start with.
+    static let isTestRun = ProcessInfo.processInfo.environment.keys.contains { $0.hasPrefix("TAKESHOT_") }
+
     func rememberLastStyle(_ style: StyleConfig) {
+        guard !Self.isTestRun else { return }
         guard let data = try? JSONEncoder().encode(style) else { return }
         try? data.write(to: lastStyleURL, options: .atomic)
     }

@@ -9,6 +9,7 @@ import CoreImage
 @MainActor
 enum DebugHooks {
     static func runIfRequested() -> Bool {
+        if AreaAndShortcutTests.runIfRequested() { return true }
         // TAKESHOT_TEST_ICONS=<png>: every Tabler icon in the map, 48 pt, white on dark, in one sheet;
         // logs ICONTEST: lines (any icon that fails to load) and quits.
         if let out = ProcessInfo.processInfo.environment["TAKESHOT_TEST_ICONS"] {
