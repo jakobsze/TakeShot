@@ -6,3 +6,4 @@ release.config
 .build-intel/
 CHANGELOG.md
 TODO.md
+AGENTS.md
