@@ -8,7 +8,7 @@ import Sparkle
 /// verifies each download against `SUPublicEDKey` (the private half lives
 /// only in the developer's Keychain), and installs it. Until a feed URL is
 /// configured the updater stays off and "Check for Updates…" explains why.
-/// Releases are produced by `scripts/release.sh` (see AGENTS.md).
+/// Releases are produced by `scripts/release.sh`.
 @MainActor
 final class AppUpdater: ObservableObject {
     static let shared = AppUpdater()
