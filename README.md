@@ -1,48 +1,177 @@
-# Takeshot
+<p align="center"><img src=".github/media/app-icon.png" width="112" alt="Takeshot app icon"></p>
 
-A free screen recorder and editor for macOS that works on your Mac. Record your screen, a window or an area
-with your camera and microphone, then turn it into a polished video with automatic zooms, a smooth
-cursor, a camera bubble, backgrounds and captions. Nothing is uploaded unless you click Upload, which sends the video
-straight to your own Google Drive or Dropbox.
+<h1 align="center">Takeshot</h1>
 
-Takeshot is free. If it saves you time, you can support its development:
+<p align="center">
+  <strong>A free screen recorder and editor for Mac.</strong><br>
+  It zooms where you click, smooths the cursor and frames your camera.<br>
+  Recording, editing and captions all happen on your Mac.
+</p>
 
-<a href="https://buymeacoffee.com/touchdesign"><img src="https://img.buymeacoffee.com/button-api/?text=Buy%20me%20a%20coffee&emoji=&slug=touchdesign&button_colour=FF4800&font_colour=ffffff&font_family=Poppins&outline_colour=000000&coffee_colour=ffffff" alt="Buy me a coffee" height="44"></a>
+<p align="center">
+  <a href="https://github.com/jakobsze/TakeShot/releases/latest"><img src="https://img.shields.io/badge/Download_for_Mac-FF4800?style=for-the-badge&logo=apple&logoColor=white" alt="Download for Mac"></a>
+  <a href="https://takeshot.co"><img src="https://img.shields.io/badge/takeshot.co-111111?style=for-the-badge" alt="Website: takeshot.co"></a>
+</p>
 
-- Record a display, a window or an area, with camera, microphone and system audio
-- Pause, resume, restart or discard while recording
-- Automatic zooms that follow your clicks, plus a smooth, resizable cursor
-- Camera bubble, built-in wallpapers, your own pictures and videos, rounded corners and shadows
-- On-device captions you can edit, import and export (SRT, VTT); cut by editing the transcript.
-  Optionally download a speech model once (264 MB) for better captions in 99 languages, made on your Mac
-- Text, arrows and pictures (also animated GIFs) on the video, plus blur, pixelate and spotlight, all moved
-  and resized right on the preview
-- Logo, intro and outro cards, device frames (also your own) and cursor styles
-- Export to MP4, MOV (including ProRes and transparent backgrounds), GIF or animated PNG
-- Optional upload to your own Google Drive or Dropbox, with a link to copy
-- A small recording pill you can dock to any edge or corner of the screen
-- Automatic updates
+<p align="center">
+  <a href="https://github.com/jakobsze/TakeShot/releases/latest"><img src="https://img.shields.io/github/v/release/jakobsze/TakeShot?label=version&color=FF4800" alt="Latest version"></a>
+  <img src="https://img.shields.io/badge/macOS-13.3_or_later-555555" alt="macOS 13.3 or later">
+  <img src="https://img.shields.io/badge/Apple_Silicon_and_Intel-555555" alt="Apple Silicon and Intel">
+</p>
 
-Requires macOS 13.3 or later, on Apple Silicon or Intel.
+![A plain screen recording, then the same recording in Takeshot with a background, a camera bubble and zooms that follow the clicks](.github/media/hero.gif)
+
+No account, no watermark, no time limit. Nothing is uploaded unless you click Upload, which sends the
+video straight to your own Google Drive or Dropbox.
+
+## See it in 23 seconds
+
+<a href=".github/media/takeshot-demo.mp4"><img src=".github/media/takeshot-demo.jpg" width="100%" alt="Play the Takeshot demo video"></a>
+
+## What it does
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Zooms that follow your clicks</strong><br>
+      Added for you after you record. Move, change or delete any of them.<br><br>
+      <img src=".github/media/zooms.gif" width="100%" alt="The video zooms in on a click and back out again">
+    </td>
+    <td width="50%" valign="top">
+      <strong>Captions made on your Mac</strong><br>
+      Edit the text, or cut the video by deleting words from the transcript.<br><br>
+      <img src=".github/media/captions.gif" width="100%" alt="Captions appear at the bottom of a recording">
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Your camera, your way</strong><br>
+      Change its size, shape and corner after recording.<br><br>
+      <img src=".github/media/camera.gif" width="100%" alt="Changing the size and roundness of the camera in the editor">
+    </td>
+    <td width="50%" valign="top">
+      <strong>Backgrounds</strong><br>
+      Wallpapers, colours, or your own picture or video.<br><br>
+      <img src=".github/media/backgrounds.gif" width="100%" alt="Choosing a new wallpaper in the editor">
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Blur, arrows and text</strong><br>
+      Hide private details and point at what matters.<br><br>
+      <img src=".github/media/blur-and-arrows.gif" width="100%" alt="Two cards are blurred, then an arrow and a note appear">
+    </td>
+    <td width="50%" valign="top">
+      <strong>One recording, any shape</strong><br>
+      Wide, square, vertical or an exact size.<br><br>
+      <img src=".github/media/shapes.gif" width="100%" alt="The same recording in wide, square and vertical shapes">
+    </td>
+  </tr>
+</table>
+
+### Change everything on a timeline
+
+![Selecting a zoom on the timeline and changing how close it gets](.github/media/editor.gif)
+
+## Coming in the next version
+
+These work already and are being tested. They aren't in the download above yet.
+
+- **Edit with Claude or ChatGPT.** Connect an AI app and ask in plain words: "Cut the silences, zoom in where I
+  click, and export it." It works on your Mac through MCP, and every edit can be undone. It's off until you turn it
+  on. What the AI reads or looks at (pictures from the video, transcripts, names) is sent to that AI company; the
+  recording itself stays on your Mac.
+- **Find private details.** Takeshot looks for passwords, keys, card numbers, emails and phone numbers in the
+  video and covers the ones you choose, also while they scroll. Check the result before you share it.
+- **Record an iPhone or iPad** over its cable, with sound.
+- **Open a video you already have** and edit it like a recording.
+- **Caption styles.** Four ready-made looks, plus your own font, colours, position and animation, and the spoken
+  word lit up.
+- **Music that makes room for your voice.** It gets quieter while you speak.
+- **Better camera.** Up to 4K if your camera can do it, and a blurred background behind you.
+- **Smaller things.** A solid cover next to blur and pixelate, export presets, panels you can resize, and zooms
+  that last as long as you hold the button.
 
 ## Install
 
 1. Download `Takeshot-<version>.zip` from the
    [latest release](https://github.com/jakobsze/TakeShot/releases/latest) and double-click it.
 2. Drag **Takeshot.app** into your **Applications** folder.
-3. Open it. The first time, macOS says it can't verify the app (it isn't notarized by Apple yet).
+3. Open it. The first time, macOS says it can't verify the app, because it isn't notarized by Apple.
    Click **Done**, then open **System Settings → Privacy & Security**, scroll down and click
    **Open Anyway** next to the Takeshot message, and confirm. You only need to do this once.
-4. Allow the permissions Takeshot asks for:
-   - **Screen & System Audio Recording**: to record your screen
-   - **Camera** and **Microphone**: only if you record them
-   - **Accessibility**: to record clicks and keystrokes for automatic zooms and the cursor
-   - **Speech Recognition**: only if you create captions
 
-   After granting Screen Recording, macOS may ask you to quit and reopen Takeshot.
+Later versions install themselves through **Check for Updates…** (in the menu-bar icon and the pill's ⚙︎ menu).
 
-Recordings are saved to `~/Movies/Takeshot`. Later versions install themselves through
-**Check for Updates…** (in the menu-bar icon and the pill's ⚙︎ menu).
+<details>
+<summary><strong>Which permissions does it ask for, and why?</strong></summary>
+
+<br>
+
+| Permission | What it's for |
+|---|---|
+| Screen & System Audio Recording | Recording your screen and the Mac's own sound |
+| Accessibility | Seeing where you click, for automatic zooms and the cursor |
+| Input Monitoring | Showing the keys you press in the video |
+| Camera and Microphone | Only if you record them |
+| Speech Recognition | Only if you create captions |
+
+After you allow Screen Recording, macOS may ask you to quit and reopen Takeshot.
+
+</details>
+
+## All features
+
+<details>
+<summary><strong>Recording</strong></summary>
+
+- A display, a window or an area, with camera, microphone and system audio
+- Pause, resume, restart or discard while recording
+- A small recording pill you can dock to any edge or corner of the screen
+- Recordings are saved to `~/Movies/Takeshot`
+
+</details>
+
+<details>
+<summary><strong>Editing</strong></summary>
+
+- Automatic zooms that follow your clicks, plus zooms you add yourself
+- A smooth, resizable cursor in several styles
+- Camera bubble, wallpapers, your own pictures and videos, rounded corners and shadows
+- Text, arrows and pictures (also animated GIFs), plus blur, pixelate and spotlight, moved and resized
+  right on the preview
+- Logo, intro and outro cards, and device frames (also your own)
+- Split, cut and change the speed
+
+</details>
+
+<details>
+<summary><strong>Captions</strong></summary>
+
+- Made on your Mac, and you can edit, import and export them (SRT, VTT)
+- Cut the video by editing the transcript
+- Optional speech model, downloaded once (264 MB), for better captions in 99 languages
+
+</details>
+
+<details>
+<summary><strong>Export and sharing</strong></summary>
+
+- MP4, MOV (including ProRes and transparent backgrounds), GIF or animated PNG
+- Up to 4K at 60 fps
+- Optional upload to your own Google Drive or Dropbox, with a link to copy
+
+</details>
+
+## Help and feedback
+
+- [Guides](https://takeshot.co/guides.html): recording with sound, one window, your camera and more
+- [Report a problem or suggest a feature](https://github.com/jakobsze/TakeShot/issues)
+- [What's new](https://takeshot.co/changelog.html) and [privacy](https://takeshot.co/privacy.html)
+
+Takeshot is free. If it saves you time, you can support its development:
+
+<a href="https://buymeacoffee.com/touchdesign"><img src="https://img.buymeacoffee.com/button-api/?text=Buy%20me%20a%20coffee&emoji=&slug=touchdesign&button_colour=FF4800&font_colour=ffffff&font_family=Poppins&outline_colour=000000&coffee_colour=ffffff" alt="Buy me a coffee" height="44"></a>
 
 ## Build from source
 
@@ -62,3 +191,5 @@ Automatic updates use [Sparkle](https://sparkle-project.org) (MIT License). Capt
 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT License). Icons are from
 [Tabler Icons](https://tabler.io/icons) (MIT License). Their license texts ship inside the app in
 `Takeshot.app/Contents/Resources/` (`Sparkle-LICENSE.txt`, `whisper-LICENSE.txt`, `Tabler-LICENSE.txt`).
+
+The app shown in the videos is a made-up dashboard.
