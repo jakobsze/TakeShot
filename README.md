@@ -9,14 +9,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jakobsze/TakeShot/releases/latest"><img src="https://img.shields.io/badge/Download_for_Mac-FF4800?style=for-the-badge&logo=apple&logoColor=white" alt="Download for Mac"></a>
-  <a href="https://takeshot.co"><img src="https://img.shields.io/badge/takeshot.co-111111?style=for-the-badge" alt="Website: takeshot.co"></a>
+  <a href="https://github.com/jakobsze/TakeShot/releases/latest"><img src=".github/media/button-download.svg" alt="Download for Mac"></a>
+  <a href="https://takeshot.co"><img src=".github/media/button-website.svg" alt="Website: takeshot.co"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/jakobsze/TakeShot/releases/latest"><img src="https://img.shields.io/github/v/release/jakobsze/TakeShot?label=version&color=FF4800" alt="Latest version"></a>
-  <img src="https://img.shields.io/badge/macOS-13.3_or_later-555555" alt="macOS 13.3 or later">
-  <img src="https://img.shields.io/badge/Apple_Silicon_and_Intel-555555" alt="Apple Silicon and Intel">
+  <img src=".github/media/badge-macos.svg" alt="macOS 13.3 or later">
+  <img src=".github/media/badge-chips.svg" alt="Apple Silicon and Intel">
 </p>
 
 ![A plain screen recording, then the same recording in Takeshot with a background, a camera bubble and zooms that follow the clicks](.github/media/hero.gif)
