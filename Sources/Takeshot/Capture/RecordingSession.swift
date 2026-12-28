@@ -10,6 +10,10 @@ import AVFoundation
 @MainActor
 final class RecordingSession {
     private let screenEngine = ScreenCaptureEngine()
+    private let phoneEngine = PhoneCaptureEngine()
+    /// The one of the two that writes screen.mov.
+    private var screen: any ScreenRecorder { isPhone ? phoneEngine : screenEngine }
+    private var isPhone = false
     private let webcamEngine = WebcamCaptureEngine.shared
     private let inputRecorder = InputEventRecorder()
     private let cursorRecorder = CursorShapeRecorder()
@@ -36,6 +40,15 @@ final class RecordingSession {
         return now - sessionStart - pausedTotal - currentPause
     }
 
+    /// iPhone recordings: connects to the phone, before the countdown. `onLost` is called if it's
+    /// unplugged after that. Does nothing for the Mac's screen.
+    func prepare(config: RecordingConfiguration, onLost: @escaping () -> Void) async throws {
+        guard case .phone(let device) = config.source else { return }
+        isPhone = true
+        phoneEngine.onLost = onLost
+        try await phoneEngine.open(device, sound: config.systemAudioEnabled)
+    }
+
     func start(config: RecordingConfiguration) async throws {
         var config = config
         // The window list can be minutes old: if the window was moved or resized since,
@@ -60,6 +73,8 @@ final class RecordingSession {
                 width: rect.width,
                 height: rect.height
             )
+        case .phone:
+            displayFrame = .zero // Its size is known once it records.
         }
 
         // No system prompts here: they used to pop up mid-countdown. Permissions are asked for
@@ -69,10 +84,16 @@ final class RecordingSession {
         pausedTotal = 0
         pauseStartedAt = nil
         isPaused = false
-        inputRecorder.start(sessionStart: sessionStart, recordKeystrokes: config.recordKeystrokes)
-        cursorRecorder.start(folder: folder) { [inputRecorder] in inputRecorder.sessionTime() }
-
-        try await screenEngine.start(source: config.source, config: config, outputURL: folder.appendingPathComponent("screen.mov"))
+        let screenURL = folder.appendingPathComponent("screen.mov")
+        if isPhone {
+            // The Mac's pointer and keys have nothing to do with the phone, so neither is recorded.
+            try phoneEngine.start(outputURL: screenURL, sound: config.systemAudioEnabled, highQuality: config.highQuality)
+            displayFrame = CGRect(origin: .zero, size: phoneEngine.videoSize)
+        } else {
+            inputRecorder.start(sessionStart: sessionStart, recordKeystrokes: config.recordKeystrokes)
+            cursorRecorder.start(folder: folder) { [inputRecorder] in inputRecorder.sessionTime() }
+            try await screenEngine.start(source: config.source, config: config, outputURL: screenURL)
+        }
         if case .window(let window) = config.source { startWindowTracking(windowID: window.windowID) }
         writeCheckpoint()
         let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
@@ -102,12 +123,36 @@ final class RecordingSession {
         var draft = Project(name: ProjectPaths.defaultName(for: config.source), duration: 0,
                             displayFrameX: displayFrame.origin.x, displayFrameY: displayFrame.origin.y,
                             displayFrameWidth: displayFrame.width, displayFrameHeight: displayFrame.height)
-        draft.screenOffset = (screenEngine.firstFramePTSSeconds ?? sessionStart) - sessionStart
-        draft.hasSystemAudio = screenEngine.hasAudio
-        draft.style = AppSettings.shared.styleForNewProject()
+        draft.screenOffset = (screen.firstFramePTSSeconds ?? sessionStart) - sessionStart
+        draft.hasSystemAudio = screen.hasAudio
+        draft.style = newStyle()
         if let data = try? JSONEncoder().encode(draft) {
             try? data.write(to: folder.appendingPathComponent(ProjectRecovery.draftFileName), options: .atomic)
         }
+    }
+
+    private func newStyle() -> StyleConfig {
+        let style = AppSettings.shared.styleForNewProject()
+        return isPhone ? Self.phoneStyle(style, size: displayFrame.size) : style
+    }
+
+    /// The usual look for new projects, without a device frame made for a wide screen (a laptop's,
+    /// say) around an upright phone, or the other way round.
+    static func phoneStyle(_ style: StyleConfig, size: CGSize) -> StyleConfig {
+        var style = style
+        let upright = size.height > size.width
+        switch style.deviceFrame {
+        case .laptop, .display:
+            style.deviceFrame = .none
+        case .custom:
+            guard let screen = CustomFrameStore.frame(style.customFrameName)?.screen, (screen.height > screen.width) == upright else {
+                style.deviceFrame = .none
+                break
+            }
+        case .none, .phone, .tablet:
+            break
+        }
+        return style
     }
 
     private func stopCheckpoints() {
@@ -153,7 +198,7 @@ final class RecordingSession {
         guard !isPaused else { return }
         isPaused = true
         pauseStartedAt = CACurrentMediaTime()
-        screenEngine.pause()
+        screen.pause()
         webcamEngine.pause()
         inputRecorder.pause()
         cursorRecorder.setPaused(true)
@@ -164,7 +209,7 @@ final class RecordingSession {
         isPaused = false
         if let started = pauseStartedAt { pausedTotal += CACurrentMediaTime() - started }
         pauseStartedAt = nil
-        screenEngine.resume()
+        screen.resume()
         webcamEngine.resume()
         inputRecorder.resume()
         cursorRecorder.setPaused(false)
@@ -175,7 +220,7 @@ final class RecordingSession {
         stopCheckpoints()
         inputRecorder.stop()
         cursorRecorder.stop()
-        await screenEngine.cancel()
+        await screen.cancel()
         if hasWebcam { await webcamEngine.stop() }
         if let folder { try? FileManager.default.removeItem(at: folder) }
         folder = nil
@@ -188,7 +233,7 @@ final class RecordingSession {
 
         inputRecorder.stop()
         cursorRecorder.stop()
-        try await screenEngine.stop()
+        try await screen.stop()
         var webcamResult = WebcamCaptureEngine.Result()
         if hasWebcam {
             webcamResult = await webcamEngine.stop()
@@ -204,7 +249,7 @@ final class RecordingSession {
         // Offsets that line the separate clocks up. Events and the camera
         // are both relative to `sessionStart` on the host clock; the screen
         // file's t=0 is its first captured frame.
-        let screenOffset = (screenEngine.firstFramePTSSeconds ?? sessionStart) - sessionStart
+        let screenOffset = (screen.firstFramePTSSeconds ?? sessionStart) - sessionStart
         let webcamOffset = webcamResult.videoStartHostTime.map { ($0 - sessionStart) - screenOffset } ?? 0
         let micOffset = webcamResult.audioStartHostTime.map { ($0 - sessionStart) - screenOffset } ?? 0
         if config.cameraDeviceID != nil && webcamResult.videoURL == nil {
@@ -224,12 +269,13 @@ final class RecordingSession {
         project.webcamOffset = webcamOffset
         project.micFileName = webcamResult.audioURL?.lastPathComponent
         project.micOffset = micOffset
-        project.hasSystemAudio = screenEngine.hasAudio
+        project.hasSystemAudio = screen.hasAudio
         project.hasMicrophone = webcamResult.audioURL != nil
         project.hasCameraVideo = webcamResult.videoURL != nil
-        project.style = AppSettings.shared.styleForNewProject()
+        project.style = newStyle()
         project.clips = [Clip(sourceStart: 0, sourceEnd: duration)]
-        if AppSettings.shared.createAutomaticZooms {
+        // Nothing tells where an iPhone was tapped.
+        if AppSettings.shared.createAutomaticZooms, !isPhone {
             project.zoomRanges = AutoZoomGenerator.generate(events: events.events, project: project)
         }
         try project.save(to: folder)

@@ -3,7 +3,7 @@ import AppKit
 import AVFoundation
 import ImageIO
 
-/// Development QA harness (TAKESHOT_QA=<project folder>, TAKESHOT_QA_PARTS=options,audio,export,edits).
+/// Development QA harness (TAKESHOT_QA=<project folder>, TAKESHOT_QA_PARTS=options,audio,export,edits,cards,ai).
 /// Verifies every style option visibly changes the render, audio options
 /// change the mix, every export setting produces a valid file, and editing
 /// operations behave. Results are logged as "QA: PASS/FAIL ..." lines.
@@ -33,6 +33,7 @@ enum TestHarness {
                 if parts.contains("audio") { failures += try await audioTest(folder: folder) }
                 if parts.contains("export") { failures += try await exportTest(folder: folder) }
                 if parts.contains("edits") { failures += try await editsTest(folder: folder) }
+                if parts.contains("ai") { failures += try await aiTest(folder: folder) }
                 if parts.contains("cards") { failures += try await cardsTest(folder: folder) }
             } catch {
                 log("FAIL harness error \(error)")
@@ -47,6 +48,11 @@ enum TestHarness {
     private static func log(_ s: String) { NSLog("QA: \(s)") }
 
     // MARK: - Rendering helpers
+
+    private static func caption(_ p: inout Project, _ d: Double) {
+        p.captions = [CaptionSegment(start: 0, end: d, text: "QA caption line")]
+        p.style.showCaptions = true
+    }
 
     private static func makeState(_ base: EditorModel, _ project: Project) -> RenderState {
         let (logFile, images) = RenderAssets.loadRecordedCursors(folder: base.folder)
@@ -166,9 +172,20 @@ enum TestHarness {
             ("annotation.arrow", { $0.annotations = [Annotation(start: 0, end: d, kind: .arrow, followsRecording: true, colorHex: "FF0000", animation: .typewriter)] }),
             ("mask.blur", { $0.masks = [MaskRange(start: 0, end: d, kind: .blur, x: 0.2, y: 0.2, w: 0.6, h: 0.6, intensity: 1)] }),
             ("mask.pixelate", { $0.masks = [MaskRange(start: 0, end: d, kind: .pixelate, x: 0.2, y: 0.2, w: 0.6, h: 0.6, intensity: 1)] }),
+            ("mask.solid", { $0.masks = [MaskRange(start: 0, end: d, kind: .solid, x: 0.2, y: 0.2, w: 0.6, h: 0.6, colorHex: "FF0000")] }),
             ("mask.spotlight", { $0.masks = [MaskRange(start: 0, end: d, kind: .highlight, x: 0.4, y: 0.4, w: 0.2, h: 0.2, intensity: 1)] }),
             ("captions.show", { $0.captions = [CaptionSegment(start: 0, end: d, text: "QA caption line")]; $0.style.showCaptions = true }),
             ("captions.size", { $0.captions = [CaptionSegment(start: 0, end: d, text: "QA caption line")]; $0.style.showCaptions = true; $0.style.captionsSize = 2.2 }),
+            ("captions.font", { caption(&$0, d); $0.style.captionFontName = "Georgia" }),
+            ("captions.weight", { caption(&$0, d); $0.style.captionWeight = .heavy }),
+            ("captions.colour", { caption(&$0, d); $0.style.captionColorHex = "00FF00" }),
+            ("captions.background", { caption(&$0, d); $0.style.captionBackgroundHex = "FF0000"; $0.style.captionBackgroundOpacity = 1 }),
+            ("captions.outline", { caption(&$0, d); $0.style.captionBackgroundOpacity = 0; $0.style.captionOutline = 1 }),
+            ("captions.uppercase", { caption(&$0, d); $0.style.captionUppercase = true }),
+            ("captions.top", { caption(&$0, d); $0.style.captionVertical = .top }),
+            ("captions.left", { caption(&$0, d); $0.style.captionHorizontal = .left }),
+            ("captions.highlight", { caption(&$0, d); $0.style.captionHighlight = .box }),
+            ("captions.oneWord", { caption(&$0, d); $0.style.captionAmount = .oneWord }),
             ("clip.hideCursor", { $0.clips[0].hideCursor = true }),
             ("cursor.dot", { $0.style.cursorStyle = .dot }),
             ("cursor.highlight", { $0.style.cursorStyle = .highlight }),
@@ -202,6 +219,7 @@ enum TestHarness {
                 ("camera.aspectLandscape", { $0.style.cameraAspect = .landscape }),
                 ("camera.aspectPortrait", { $0.style.cameraAspect = .portrait }),
                 ("camera.removeBackground", { $0.style.cameraRemoveBackground = true }),
+                ("camera.blurBackground", { $0.style.cameraBackgroundBlur = 1 }),
                 ("camera.autoFrameOff", { $0.style.cameraAutoFrame = false; $0.style.cameraZoom = 1.8 }),
                 ("camera.zoom", { $0.style.cameraZoom = 2.5 }),
                 ("camera.shadowOff", { $0.style.cameraShadow = 0; $0.style.backgroundType = .color; $0.style.backgroundColorHex = "FFFFFF" }),
@@ -212,6 +230,11 @@ enum TestHarness {
             ]
         }
 
+        // A caption setting has to change the caption, not just show one.
+        var plainCaption = base
+        caption(&plainCaption, d)
+        let captionBaseline = try await renderFrames(makeState(model, plainCaption), times: times)
+
         var failures = 0
         for (name, mutate) in cases {
             var p = base
@@ -221,7 +244,7 @@ enum TestHarness {
                 let total = p.clipMap.outputDuration
                 let caseTimes = p.style.hasCard(.outro) ? times.map { abs($0 - (d - 0.25)) < 0.001 ? total - 0.25 : $0 } : times
                 let frames = try await renderFrames(makeState(model, p), times: caseTimes)
-                let scores = zip(baseline, frames).map { diff($0, $1) }
+                let scores = zip(name.hasPrefix("captions.") && name != "captions.show" ? captionBaseline : baseline, frames).map { diff($0, $1) }
                 let best = scores.max() ?? 0
                 let ok = best >= 3
                 if !ok { failures += 1 }
@@ -358,10 +381,17 @@ enum TestHarness {
 
     // MARK: - Audio
 
-    private static func audioLevel(_ state: RenderState) async throws -> Double {
+    private static func audioLevel(_ state: RenderState) async throws -> Double { rms(try await audioSamples(state)) }
+
+    private static func rms(_ a: some Collection<Float>) -> Double {
+        a.isEmpty ? 0 : sqrt(a.reduce(0.0) { $0 + Double($1 * $1) } / Double(a.count))
+    }
+
+    /// The mix as heard, mono at 24 kHz.
+    private static func audioSamples(_ state: RenderState) async throws -> [Float] {
         let built = try await CompositionBuilder.build(state: state, box: RenderStateBox(state, highQuality: false), renderSize: CGSize(width: 64, height: 36), fps: 10)
         let tracks = try await built.composition.loadTracks(withMediaType: .audio)
-        guard !tracks.isEmpty else { return 0 }
+        guard !tracks.isEmpty else { return [] }
         let reader = try AVAssetReader(asset: built.composition)
         let out = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true,
@@ -370,15 +400,102 @@ enum TestHarness {
         out.audioMix = built.audioMix
         reader.add(out)
         guard reader.startReading() else { throw reader.error ?? NSError(domain: "QA", code: 1) }
-        var sum = 0.0, n = 0
+        var samples: [Float] = []
         while let b = out.copyNextSampleBuffer(), let block = CMSampleBufferGetDataBuffer(b) {
             let len = CMBlockBufferGetDataLength(block)
             var a = [Float](repeating: 0, count: len / 4)
             a.withUnsafeMutableBytes { _ = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: len, destination: $0.baseAddress!) }
-            for v in a { sum += Double(v * v) }
-            n += a.count
+            samples += a
         }
-        return n > 0 ? sqrt(sum / Double(n)) : 0
+        return samples
+    }
+
+    /// Music under speech: finding the speech, the volume curve, and what is heard in the mix.
+    private static func duckingTest(_ model: EditorModel, _ base: Project) async throws -> Int {
+        var failures = 0
+        func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+            if !ok { failures += 1 }
+            log("\(ok ? "PASS" : "FAIL") audio ducking.\(name) \(detail)")
+        }
+        // 20 s of room noise with speech at 4-7 and 12-15 s, a mouse click every second and a run of key presses.
+        func peaks(noise: Float, voice: Float, click: Float) -> [Float] {
+            (0..<1000).map { i -> Float in
+                let t = Double(i) / 50
+                if (4..<7).contains(t) || (12..<15).contains(t) { return i % 9 < 6 ? voice : voice * 0.2 }
+                if i % 50 == 0 || ((17..<19).contains(t) && i % 7 == 0) { return click }
+                return noise * (i % 3 == 0 ? 1 : 0.7)
+            }
+        }
+        func finds(_ p: [Float]) -> Bool {
+            let s = MusicDucking.speech(peaks: p).map { ($0.lowerBound, $0.upperBound) }
+            return s.count == 2 && abs(s[0].0 - 4) < 0.2 && abs(s[0].1 - 7) < 0.2 && abs(s[1].0 - 12) < 0.2 && abs(s[1].1 - 15) < 0.2
+        }
+        check("findsSpeech", finds(peaks(noise: 0.003, voice: 0.4, click: 0.3)))
+        check("quietMic", finds(peaks(noise: 0.0008, voice: 0.02, click: 0.02)))
+        check("noisyRoom", finds(peaks(noise: 0.03, voice: 0.3, click: 0.3)))
+        let hum: [Float] = (0..<1000).map { $0 % 2 == 0 ? 0.004 : 0.003 }
+        check("noiseOnly", MusicDucking.speech(peaks: hum).isEmpty && MusicDucking.speech(peaks: []).isEmpty)
+
+        // A cut, double speed and a muted clip.
+        let map = ClipMap(clips: [Clip(sourceStart: 0, sourceEnd: 6), Clip(sourceStart: 10, sourceEnd: 20, speed: 2), Clip(sourceStart: 20, sourceEnd: 30, volume: 0)], lead: 3)
+        let apart = MusicDucking.outputSpans([4...7, 14...16, 22...25], offset: 0, map: map)
+        let joined = MusicDucking.outputSpans([4...7, 12...16, 22...25], offset: 0, map: map)
+        let shifted = MusicDucking.outputSpans([4...5], offset: 0.5, map: map)
+        check("followsEdits", apart == [7...9, 11...12] && joined == [7...12] && shifted == [7.5...8.5], "\(apart) \(joined) \(shifted)")
+        let curve = MusicDucking.envelope(spans: [5...8, 17...19.5], low: 0.25, duration: 20, fade: 2)
+        func level(_ t: Double) -> Double {
+            guard let i = curve.lastIndex(where: { $0.t <= t }), i + 1 < curve.count else { return curve.last?.level ?? -1 }
+            let a = curve[i], b = curve[i + 1]
+            return a.level + (b.level - a.level) * (t - a.t) / (b.t - a.t)
+        }
+        let expected: [(Double, Double)] = [(1, 1), (5, 0.25), (8.3, 0.25), (12, 1), (19, 0.125)]
+        check("curve", expected.allSatisfy { abs(level($0.0) - $0.1) < 1e-3 } && curve.last?.level == 0
+              && zip(curve, curve.dropFirst()).allSatisfy { $0.t < $1.t }, "points=\(curve.count)")
+
+        // The music alone is what the mix gains over the same mix without it.
+        let tone = FileManager.default.temporaryDirectory.appendingPathComponent("qa-tone-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: tone) }
+        try writeTone(to: tone)
+        var p = base
+        let without = try await audioSamples(makeState(model, p))
+        p.style.backgroundMusicPath = tone.path
+        p.style.backgroundMusicVolume = 0.5
+        p.style.duckMusic = true
+        let state = makeState(model, p)
+        let with = try await audioSamples(state)
+        let speech = await MusicDucking.spans(state: state)
+        let music = zip(with, without).map { $0 - $1 }
+        func heard(_ a: Double, _ b: Double) -> Double { rms(music[min(music.count, Int(a * 24000))..<min(music.count, Int(b * 24000))]) }
+        let end = state.clipMap.outputDuration - 2
+        let inside = speech.first { min($0.upperBound, end) - $0.lowerBound > 0.5 }
+        var quiet: Double?
+        for t in stride(from: 0.0, to: end - 0.5, by: 0.1) where quiet == nil {
+            if speech.allSatisfy({ t + 0.5 < $0.lowerBound - MusicDucking.down || t > $0.upperBound + MusicDucking.hold + MusicDucking.up }) { quiet = t }
+        }
+        let list = speech.map { String(format: "%.2f-%.2f", $0.lowerBound, $0.upperBound) }.joined(separator: " ")
+        if let inside, let quiet {
+            let full = heard(quiet, quiet + 0.5)
+            let drop = 20 * log10(full / max(1e-9, heard(inside.lowerBound + 0.05, inside.lowerBound + 0.45)))
+            check("heardInMix", abs(drop - 12) < 1, String(format: "drop=%.1f dB full=%.4f speech=", drop, full) + list)
+        } else {
+            log("INFO audio ducking.heardInMix skipped: needs a recording with both speech and a pause, speech=\(list)")
+        }
+        p.style.muteMicrophone = true
+        p.style.muteSystemAudio = true
+        let muted = await MusicDucking.spans(state: makeState(model, p))
+        check("mutedVoice", muted.isEmpty)
+        return failures
+    }
+
+    /// Ten seconds of an even tone.
+    private static func writeTone(to url: URL) throws {
+        let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!
+        let file = try AVAudioFile(forWriting: url, settings: [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 44100,
+                                                               AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16])
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 441_000)!
+        buffer.frameLength = 441_000
+        for i in 0..<441_000 { buffer.floatChannelData![0][i] = 0.3 * sinf(Float(i) * 2 * .pi * 440 / 44100) }
+        try file.write(from: buffer)
     }
 
     private static func audioTest(folder: URL) async throws -> Int {
@@ -430,6 +547,7 @@ enum TestHarness {
             if !ok { failures += 1 }
             log("\(ok ? "PASS" : "FAIL") audio \(name) rms=\(String(format: "%.5f", level)) expected=\(expect)")
         }
+        if base.micSource != nil { failures += try await duckingTest(model, base) }
         // Improve microphone: offline processing must produce a file and change the mix.
         if let mic = base.micSource {
             do {
@@ -642,6 +760,77 @@ enum TestHarness {
             log("\(ok ? "PASS" : "FAIL") edit \(name) \(detail)")
         }
         func settle() async { try? await Task.sleep(nanoseconds: 400_000_000) }
+        // Rounded corners must match the shape drawn in one go, also between whole pixels (a hairline showed on two edges).
+        let raw = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull()])
+        var worst = 0
+        for (i, f) in [0.0, 0.1, 0.25, 0.5, 0.75, 0.9].enumerated() {
+            for radius in [6.0, 30, 70] {
+                let rect = CGRect(x: 10 + f, y: 12 + 0.9 - f, width: 140 + f * 1.7, height: i % 2 == 0 ? 140 + f * 1.7 : 151.3)
+                let side = 180, bounds = CGRect(x: 0, y: 0, width: side, height: side)
+                guard let mask = ContinuousCorners.mask(rect: rect, radius: radius) else { worst = 255; continue }
+                var made = [UInt8](repeating: 0, count: side * side * 4), drawn = [UInt8](repeating: 0, count: side * side)
+                raw.render(mask.composited(over: CIImage(color: CIColor(red: 0, green: 0, blue: 0)).cropped(to: bounds)),
+                           toBitmap: &made, rowBytes: side * 4, bounds: bounds, format: .RGBA8, colorSpace: nil)
+                drawn.withUnsafeMutableBytes { buffer in
+                    guard let ctx = CGContext(data: buffer.baseAddress, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side,
+                                              space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return }
+                    ctx.setFillColor(gray: 1, alpha: 1)
+                    ctx.addPath(ContinuousCorners.path(in: rect, radius: radius))
+                    ctx.fillPath()
+                }
+                for p in 0..<side * side { worst = max(worst, abs(Int(made[p * 4]) - Int(drawn[p]))) }
+            }
+        }
+        check("corners.noHairline", worst <= 4, "difference=\(worst)")
+        // A wider settings panel shows more backgrounds in a row; the usual width stays as it was.
+        let grids = [360.0, 400, 450, 520, 640].map { [SwatchGrid.columns(4, panel: $0), SwatchGrid.columns(8, panel: $0)] }
+        check("swatches.columns", grids == [[4, 8], [4, 8], [5, 10], [5, 11], [7, 15]], "\(grids)")
+        // A zoom of 1.0 is no zoom.
+        var flat = model.project, unzoomed = model.project
+        flat.zoomRanges = [ZoomRange(start: 0, end: flat.duration, scale: 1, mode: .manual, targetX: 0.1, targetY: 0.1)]
+        unzoomed.zoomRanges = []
+        flat.style.defaultZoom = 2; unzoomed.style.defaultZoom = 2
+        let middle = [model.duration / 2]
+        let a = try await renderFrames(makeState(model, flat), times: middle), b = try await renderFrames(makeState(model, unzoomed), times: middle)
+        check("zoom.one", diff(a[0], b[0]) == 0, "changedPixels=\(diff(a[0], b[0]))")
+        // Private details: made-up ones, put together here so no file holds something that looks like a real key.
+        let token = "ghp" + "_" + "Ab3dE6gH9jK2mN5pQ8sT1vW4"
+        let secret: [(PrivateKind, String)] = [
+            (.email, "Contact: anna@example.com today"), (.phone, "Call +48 601 234 567"), (.phone, "(415) 555-0132"),
+            (.card, "Card 4111 1111 1111 1111"), (.account, "DE89 3704 0044 0532 0130 00"), (.idNumber, "PESEL 44051401359"),
+            (.key, "TOKEN \(token)"), (.password, "Password: hunter2x!"),
+        ]
+        for (kind, text) in secret {
+            check("private.\(kind.rawValue)", PrivateDetails.find(in: text).map(\.kind) == [kind], text.hasPrefix("TOKEN") ? "" : text)
+        }
+        let harmless = ["2026-12-25 14:30:22", "Order 1234567890123456", "192.168.100.200", "Total: 1 234 567,89", "Forgot password?",
+                        "Password: ••••••••", "Reset your password: click here", "550e8400-e29b-41d4-a716-446655440000", "Meeting @ 14.30"]
+        let alarms = harmless.filter { !PrivateDetails.find(in: $0).isEmpty }
+        check("private.harmless", alarms.isEmpty, "\(alarms)")
+        // Typed from 1.0 s, readable as an address from 1.4 s, one letter misread at 2.0 s, gone at 3.0 s.
+        let place = CGRect(x: 0.2, y: 0.3, width: 0.2, height: 0.02)
+        func reading(_ start: Double, _ end: Double, _ text: String?) -> PrivateDetailScanner.Reading {
+            var r = PrivateDetailScanner.Reading(start: start, end: end)
+            if let text {
+                r.lines = [.init(text: text, box: place)]
+                r.details = PrivateDetails.find(in: text).map { .init(kind: $0.kind, text: text, box: place) }
+            }
+            return r
+        }
+        var readings = [reading(0, 0.8, nil), reading(1.0, 1.2, "anna.no"), reading(1.4, 1.8, "anna.nowak@example.com"),
+                        reading(2.0, 2.8, "anna.nowakoexample.com"), reading(3.0, 5.0, nil)]
+        PrivateDetailScanner.lookAgain(&readings)
+        let followed = PrivateDetailScanner.follow(readings, duration: 5)
+        let spans = followed.first?.spans ?? []
+        check("private.followed", followed.count == 1 && spans.count == 1 && spans[0].start < 0.81 && spans[0].start > 0.7 && spans[0].end > 2.99 && spans[0].end < 3.1
+              && spans[0].rect.contains(place), "\(spans)")
+        let finding = PrivateFinding(kind: .email, text: "anna.nowak@example.com", spans: spans, picture: nil)
+        let covers = model.project.masks.count
+        model.cover([finding], with: .solid)
+        check("private.cover", model.project.masks.count == covers + 1 && model.uncovered([finding]).isEmpty)
+        model.undo()
+        check("private.undo", model.project.masks.count == covers && model.uncovered([finding]).count == 1)
+
         let original = model.project
         // Durations below are the recording's own: no cards adding time before or after it.
         model.updateStyle { $0.introTitle = ""; $0.introSubtitle = ""; $0.outroTitle = ""; $0.outroSubtitle = "" }
@@ -676,6 +865,45 @@ enum TestHarness {
         check("addZoom", zoomCount >= 1, "zooms=\(zoomCount)")
         model.regenerateAutoZooms()
         check("regenerateAutoZooms", true, "zooms=\(model.project.zoomRanges.count) clicks=\(model.renderState.cursor.clicks.count)")
+        // A zoom lasts through a long drag; clicks and a press without a release stay as they were.
+        func zoomEnd(_ kinds: [(Double, InputEvent.Kind)]) -> Double {
+            var p = original
+            p.screenOffset = 0; p.duration = 60
+            return AutoZoomGenerator.generate(events: kinds.map { InputEvent(t: $0.0, x: 0, y: 0, kind: $0.1) }, project: p).first?.end ?? -1
+        }
+        let ends = [zoomEnd([(5, .leftDown), (5.1, .leftUp)]), zoomEnd([(5, .leftDown), (12, .move), (15, .leftUp)]),
+                    zoomEnd([(5, .leftDown), (30, .leftDown), (31, .leftUp)]), zoomEnd([(5, .leftDown), (6, .rightUp), (9, .leftUp)])]
+        check("zoomUntilRelease", zip(ends, [6.6, 16, 6.6, 10]).allSatisfy { abs($0 - $1) < 0.001 }, "ends=\(ends)")
+        // Captions: word times, edited text, and what is on screen at a time.
+        let timed = CaptionSegment(start: 1, end: 4, text: "one two three four five", words: ["one", "two", "three", "four", "five"].enumerated().map {
+            CaptionWord(start: 1 + Double($0.offset) * 0.5, end: 1.4 + Double($0.offset) * 0.5, text: $0.element) })
+        var corrected = timed, rewritten = timed, noSpaces = timed
+        corrected.text = "One, two three four five!"
+        rewritten.text = "something else entirely"
+        noSpaces.text = "字幕です"
+        noSpaces.words = [CaptionWord(start: 1, end: 2, text: "字幕"), CaptionWord(start: 2, end: 3, text: "です")]
+        let starts = CaptionRenderer.tokens(corrected).map(\.start), shared = CaptionRenderer.tokens(rewritten).map(\.start)
+        check("captionWordTimes", CaptionRenderer.tokens(timed).map(\.start) == [1, 1.5, 2, 2.5, 3] && starts == [1, 1.5, 2, 2.5, 3]
+              && shared.first == 1 && shared.count == 3 && shared == shared.sorted() && shared.allSatisfy { $0 < 4 }
+              && CaptionRenderer.tokens(noSpaces).map(\.start) == [1, 2], "edited=\(starts) rewritten=\(shared)")
+        var captionStyle = StyleConfig()
+        func shown(_ amount: CaptionAmount, _ c: CaptionSegment, width: CGFloat = 1500) -> [String] {
+            captionStyle.captionAmount = amount
+            return CaptionRenderer.parts(c, style: captionStyle, fontSize: 34, maxWidth: width).map { part in
+                part.tokens.map { $0.glue + $0.text }.joined() + "@\(part.start)"
+            }
+        }
+        let long = CaptionSegment(start: 0, end: 10, text: String(repeating: "word ", count: 30))
+        let oneLine = shown(.oneLine, long, width: 500), twoLines = shown(.twoLines, long, width: 500)
+        let amountOK = shown(.whole, timed) == ["one two three four five@1.0"] && shown(.fourWords, timed) == ["one two three four@1.0", "five@3.0"]
+        check("captionAmount", amountOK && shown(.oneWord, timed).count == 5 && oneLine.count > twoLines.count && twoLines.count > 1,
+              "lines=\(oneLine.count)/\(twoLines.count)")
+        let looksOK = CaptionLook.allCases.allSatisfy { look in
+            var st = StyleConfig()
+            look.apply(to: &st)
+            return CaptionLook.allCases.filter { $0.matches(st) } == [look]
+        }
+        check("captionLooks", looksOK && CaptionLook.classic.matches(StyleConfig()))
         model.removeAllZooms()
         check("removeAllZooms", model.project.zoomRanges.isEmpty)
         let masksBefore = model.project.masks.count
@@ -747,6 +975,34 @@ enum TestHarness {
         let savedCaptions = model.project.captions
         let count = (try? model.importCaptions(from: srtURL, replacing: true)) ?? 0
         check("importCaptions", count == 2 && model.project.captions.count == 2, "count=\(count)")
+        // Cut words leave the captions too, and undo brings them back.
+        func spoken(_ text: String, _ from: Double) -> CaptionSegment {
+            let words = text.split(separator: " ").enumerated().map { CaptionWord(start: from + Double($0.offset) * 0.3, end: from + Double($0.offset) * 0.3 + 0.2, text: String($0.element)) }
+            return CaptionSegment(start: from, end: words.last!.end + 0.1, text: text, words: words)
+        }
+        func shown() -> [String] { model.project.captions.compactMap { CaptionRenderer.shown($0, map: model.project.clipMap)?.text } }
+        func files() async -> [String] { CaptionFiles.cues(state: await model.freshState()).map(\.text) }
+        var inFiles: [String] = []
+        let clipsBefore = model.project.clips
+        model.mutate { $0.clips = [Clip(sourceStart: 0, sourceEnd: $0.duration)]; $0.captions = [spoken("Um, so uh here we go", 0.2)] }
+        let line = model.project.captions[0]
+        inFiles = await files()
+        check("cutWords.captionBefore", shown() == [line.text] && inFiles == [line.text], "\(shown())")
+        model.removeFillerWords()
+        inFiles = await files()
+        check("cutWords.caption", shown() == ["So here we go"] && inFiles == ["So here we go"] && model.project.captions == [line], "\(shown()) \(inFiles)")
+        model.undo()
+        check("cutWords.undo", shown() == [line.text], "\(shown())")
+        model.mutate { $0.captions[0].text = "Um, so uh hear we go" }
+        model.cutWords(Set(line.words!.suffix(2).map(\.id)))
+        check("cutWords.corrected", shown() == ["Um, so uh hear"], "\(shown())")
+        model.mutate { $0.captions[0].text = "Something else" }
+        check("cutWords.rewritten", shown() == ["Something else"], "\(shown())")
+        model.mutate { $0.captions = [line] }
+        model.cutWords(Set(line.words!.map(\.id)))
+        inFiles = await files()
+        check("cutWords.all", shown().isEmpty && inFiles.isEmpty, "\(shown()) \(inFiles)")
+        model.mutate { $0.clips = clipsBefore }
         model.mutate { $0.captions = savedCaptions }
         // Cards add time: lengthening the intro keeps the playhead on the same video frame.
         model.updateStyle { $0.introTitle = "QA intro"; $0.introDuration = 2 }
@@ -779,6 +1035,12 @@ enum TestHarness {
         check("presetRoundTrip", model.project.style.padding == original.style.padding || model.project.style.padding == StyleConfig().padding, "padding=\(model.project.style.padding)")
         PresetStore.delete(name: "QA preset")
         check("presetDelete", !PresetStore.names().contains("QA preset"))
+        var preset = ExportSettings()
+        preset.codec = .hevc; preset.fps = 24; preset.resolution = .p720
+        try ExportPresetStore.save(preset, name: "QA export preset")
+        check("exportPresetRoundTrip", ExportPresetStore.all().first { $0.name == "QA export preset" }?.settings == preset)
+        ExportPresetStore.delete(name: "QA export preset")
+        check("exportPresetDelete", !ExportPresetStore.all().contains { $0.name == "QA export preset" })
         model.saveNow()
         let reloaded = try Project.load(from: folder)
         check("saveReload", reloaded.name == "QA renamed" && reloaded.version == 2)
@@ -788,6 +1050,96 @@ enum TestHarness {
             for _ in 0..<120 where model.busyMessage != nil { try? await Task.sleep(nanoseconds: 500_000_000) }
             check("captions", !model.project.captions.isEmpty, "count=\(model.project.captions.count) first=\(model.project.captions.first?.text ?? "-") msg=\(model.errorMessage ?? "-")")
         }
+        return failures
+    }
+
+    // MARK: - AI apps
+
+    /// The tools AI apps use, on this project (undone at the end), and the files that connect the apps.
+    @MainActor
+    private static func aiTest(folder: URL) async throws -> Int {
+        var failures = 0
+        func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+            if !ok { failures += 1 }
+            NSLog("QA: ai.\(name) \(ok ? "ok" : "FAILED") \(detail)")
+        }
+        // Given on the command line, never set here: that would change the user's own setting.
+        guard AppSettings.shared.projectsFolder.standardizedFileURL == folder.deletingLastPathComponent().standardizedFileURL else {
+            check("folder", false, "run with -projectsFolderPath <the folder the project is in>")
+            return failures
+        }
+        let model = try await ProjectLoader.shared(folder: folder)
+        let name = folder.lastPathComponent
+        func call(_ tool: String, _ values: [String: Any] = [:]) async -> (ok: Bool, json: [String: Any], text: String) {
+            guard let known = AIToolCatalog.tools.first(where: { $0.name == tool }) else { return (false, [:], "no such tool") }
+            var all = values
+            if known.parameterNames.contains("recording") { all["recording"] = name }
+            do {
+                let result = try await AITools.shared.run(tool, AIArguments(all, allowed: known.parameterNames))
+                let text = result.content.first?["text"] as? String ?? ""
+                return (!result.isError, (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:], text)
+            } catch { return (false, [:], error.localizedDescription) }
+        }
+        func seconds() -> Double { model.project.clipMap.outputDuration }
+
+        // Every setting offered is a real one.
+        let style = AIStyle.values(model.project.style)
+        let unknown = (Array(AIStyle.ranges.keys) + Array(AIStyle.choices.keys)).filter { style[$0] == nil }
+        check("style.names", unknown.isEmpty, "\(unknown)")
+        check("tools.names", Set(AIToolCatalog.tools.map(\.name)).count == AIToolCatalog.tools.count && JSONSerialization.isValidJSONObject(AIToolCatalog.tools.map(\.json)))
+
+        model.resetCuts()
+        model.updateStyle { $0.introTitle = ""; $0.outroTitle = "" }
+        model.mutate { $0.zoomRanges = []; $0.masks = [] }
+        let full = seconds()
+        _ = await call("cut_video", ["remove": [["start": 1, "end": 2], ["start": 3, "end": 3.5]]])
+        check("cut", abs(seconds() - (full - 1.5)) < 0.02, "\(full) -> \(seconds())")
+        // 1.5 in the edited video is 2.5 in the recording now.
+        _ = await call("edit_covers", ["add": [["start": 1.5, "end": 2.5, "x": 0.1, "y": 0.2, "width": 0.3, "height": 0.1]]])
+        let mask = model.project.masks.last
+        check("cover.time", abs((mask?.start ?? 0) - 2.5) < 0.01 && abs((mask?.end ?? 0) - 4) < 0.01, "\(mask?.start ?? -1)...\(mask?.end ?? -1)")
+        _ = await call("change_speed", ["start": 0, "end": 1, "speed": 2])
+        check("speed", abs(seconds() - (full - 2)) < 0.02, "\(seconds())")
+        _ = await call("undo", ["steps": 3])
+        check("undo", abs(seconds() - full) < 0.02 && model.project.masks.isEmpty, "\(seconds())")
+        let everything = await call("cut_video", ["remove": [["start": 0, "end": full]]])
+        check("cut.notAll", !everything.ok && abs(seconds() - full) < 0.02, everything.text)
+        let overlap = await call("edit_zooms", ["add": [["start": 1, "end": 3], ["start": 2, "end": 4]]])
+        check("zoom.overlap", !overlap.ok && model.project.zoomRanges.isEmpty, overlap.text)
+        _ = await call("set_style", ["style": ["padding": 0.2, "backgroundColorHex": "#ff4f00"]])
+        check("style.set", model.project.style.padding == 0.2 && model.project.style.backgroundType == .color && model.project.style.backgroundColorHex == "FF4F00")
+        for (label, bad) in [("path", ["logoPath": "/etc/hosts"]), ("range", ["padding": 3]), ("type", ["padding": true]), ("choice", ["aspectRatio": "wide"])] as [(String, [String: Any])] {
+            check("style.refuses.\(label)", !(await call("set_style", ["style": bad])).ok)
+        }
+        let picture = try await AITools.shared.run("look_at_video", AIArguments(["recording": name, "times": [1], "view": "recording"], allowed: ["recording", "times", "view"]))
+        check("look", picture.content.count == 2 && (picture.content.last?["data"] as? String ?? "").count > 1000)
+        let record = await call("start_recording")
+        check("record.off", AppSettings.shared.aiCanRecord || !record.ok, record.text)
+        while model.canUndo { model.undo() }
+        model.saveNow()
+
+        // Connecting: ChatGPT's settings file comes back exactly as it was.
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("takeshot-ai-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        let file = temp.appendingPathComponent("config.toml"), before = "model = \"x\"\n\n[mcp_servers.other]\ncommand = \"y\"\n"
+        try before.write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        setenv("CODEX_HOME", temp.path, 1)
+        _ = try AIConnect.connectChatGPT()
+        let added = try String(contentsOf: file, encoding: .utf8)
+        _ = try AIConnect.connectChatGPT()
+        let again = try String(contentsOf: file, encoding: .utf8)
+        check("chatgpt.connect", added.hasPrefix(before) && added.contains("[mcp_servers.takeshot]") && AIConnect.chatGPTState == .connected && again == added)
+        _ = try AIConnect.disconnectChatGPT()
+        let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int
+        let after = try String(contentsOf: file, encoding: .utf8)
+        check("chatgpt.disconnect", after == before && mode == 0o600, "mode=\(mode ?? 0)")
+        unsetenv("CODEX_HOME")
+        // TAKESHOT_QA_KEEP=<folder> keeps Claude's file, to look at it.
+        let out = ProcessInfo.processInfo.environment["TAKESHOT_QA_KEEP"].map { URL(fileURLWithPath: $0) } ?? temp.appendingPathComponent("claude")
+        let bundle = try AIConnect.makeExtension(in: out)
+        check("claude.file", ((try? Data(contentsOf: bundle).count) ?? 0) > 1000)
         return failures
     }
 }

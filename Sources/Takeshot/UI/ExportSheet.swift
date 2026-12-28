@@ -13,6 +13,9 @@ struct ExportSheet: View {
     @State private var uploadAfterExport: CloudService?
     /// The temporary file an Upload export renders to; deleted when the sheet closes.
     @State private var temporaryExport: URL?
+    @State private var presets = ExportPresetStore.all()
+    @State private var showSavePreset = false
+    @State private var presetNameDraft = ""
 
     private var settings: ExportSettings { model.project.export }
 
@@ -93,6 +96,13 @@ struct ExportSheet: View {
                 upload.start(service, file: url, title: model.project.name)
             }
         }
+        .alert("Save export preset", isPresented: $showSavePreset) {
+            TextField("Preset name", text: $presetNameDraft)
+            Button("Save") { savePreset() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Saves these export settings so you can pick them for any video.")
+        }
         .onDisappear {
             upload.cancel()
             if let temporaryExport { try? FileManager.default.removeItem(at: temporaryExport.deletingLastPathComponent()) }
@@ -149,6 +159,11 @@ struct ExportSheet: View {
 
     private var form: some View {
         Form {
+            HStack {
+                Text("Preset")
+                Spacer()
+                presetMenu
+            }
             Picker("Format", selection: binding(\.format)) {
                 ForEach(ExportFormat.allCases, id: \.self) { Text($0.label).tag($0) }
             }
@@ -231,6 +246,49 @@ struct ExportSheet: View {
         .formStyle(.grouped)
         .panelForm()
         .frame(minHeight: 260, idealHeight: 470)
+    }
+
+    private var presetMenu: some View {
+        Menu {
+            if presets.isEmpty { Text("No presets yet") }
+            ForEach(presets) { preset in
+                Button {
+                    model.mutate { $0.export = preset.settings }
+                } label: {
+                    if preset.settings == settings { Label(preset.name, symbol: "checkmark") } else { Text(preset.name) }
+                }
+            }
+            Divider()
+            Button("Save these settings as preset…") {
+                presetNameDraft = ""
+                showSavePreset = true
+            }
+            if !presets.isEmpty {
+                Menu("Delete preset") {
+                    ForEach(presets) { preset in
+                        Button(preset.name, role: .destructive) {
+                            ExportPresetStore.delete(name: preset.name)
+                            presets = ExportPresetStore.all()
+                        }
+                    }
+                }
+            }
+        } label: {
+            Label(presets.first { $0.settings == settings }?.name ?? "None", symbol: "chevron.down")
+        }
+        .fixedSize()
+        .help("Export settings you saved. Changing a setting below leaves the saved preset as it is.")
+    }
+
+    private func savePreset() {
+        let name = presetNameDraft.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return }
+        do {
+            try ExportPresetStore.save(settings, name: name)
+        } catch {
+            model.errorMessage = "Couldn't save the preset: \(error.localizedDescription)"
+        }
+        presets = ExportPresetStore.all()
     }
 
     private var outputSizeLabel: String {

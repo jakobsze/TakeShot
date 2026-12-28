@@ -31,12 +31,27 @@ final class AppSettings: ObservableObject {
     @Published var recordKeystrokes: Bool { didSet { defaults.set(recordKeystrokes, forKey: "recordKeystrokes") } }
     @Published var showCameraPreview: Bool { didSet { defaults.set(showCameraPreview, forKey: "showCameraPreview") } }
     @Published var playRecordingSounds: Bool { didSet { defaults.set(playRecordingSounds, forKey: "playRecordingSounds") } }
+    @Published var cameraQuality: CameraQuality {
+        didSet {
+            defaults.set(cameraQuality.rawValue, forKey: CameraQuality.key)
+            if cameraQuality != oldValue { WebcamCaptureEngine.shared.qualityChanged() }
+        }
+    }
     @Published var highQualityCapture: Bool { didSet { defaults.set(highQualityCapture, forKey: "highQualityCapture") } }
     @Published var afterRecording: AfterRecordingAction { didSet { defaults.set(afterRecording.rawValue, forKey: "afterRecording") } }
     @Published var defaultPresetName: String? { didSet { defaults.set(defaultPresetName, forKey: "defaultPresetName") } }
     @Published var useLastStyleForNewProjects: Bool { didSet { defaults.set(useLastStyleForNewProjects, forKey: "useLastStyleForNewProjects") } }
     /// Put the exported file on the clipboard when an export finishes.
     @Published var copyExportToClipboard: Bool { didSet { defaults.set(copyExportToClipboard, forKey: "copyExportToClipboard") } }
+    /// Claude, ChatGPT and other AI apps on this Mac may use Takeshot (`AIServer`). Off until the user turns it on.
+    @Published var aiAccess: Bool {
+        didSet {
+            defaults.set(aiAccess, forKey: AISocket.enabledKey)
+            if aiAccess != oldValue { AIServer.shared.update() }
+        }
+    }
+    /// They may also start and stop recordings.
+    @Published var aiCanRecord: Bool { didSet { defaults.set(aiCanRecord, forKey: "aiCanRecord") } }
     /// Resolution of the editor preview (export always renders at full quality).
     @Published var previewQuality: PreviewQuality { didSet { defaults.set(previewQuality.rawValue, forKey: "previewQuality") } }
     /// Recording pill shows icons only (names appear as tooltips and in the menus).
@@ -100,6 +115,7 @@ final class AppSettings: ObservableObject {
             "showCameraPreview": true,
             "playRecordingSounds": true,
             "highQualityCapture": true,
+            CameraQuality.key: CameraQuality.p1080.rawValue,
             "afterRecording": AfterRecordingAction.openEditor.rawValue,
             // New recordings start with the style you last used (unless a start preset is chosen).
             "useLastStyleForNewProjects": true,
@@ -116,10 +132,13 @@ final class AppSettings: ObservableObject {
         showCameraPreview = defaults.bool(forKey: "showCameraPreview")
         playRecordingSounds = defaults.bool(forKey: "playRecordingSounds")
         highQualityCapture = defaults.bool(forKey: "highQualityCapture")
+        cameraQuality = .current
         afterRecording = AfterRecordingAction(rawValue: defaults.string(forKey: "afterRecording") ?? "") ?? .openEditor
         defaultPresetName = defaults.string(forKey: "defaultPresetName")
         useLastStyleForNewProjects = defaults.bool(forKey: "useLastStyleForNewProjects")
         copyExportToClipboard = defaults.bool(forKey: "copyExportToClipboard")
+        aiAccess = defaults.bool(forKey: AISocket.enabledKey)
+        aiCanRecord = defaults.bool(forKey: "aiCanRecord")
         previewQuality = PreviewQuality(rawValue: defaults.integer(forKey: "previewQuality")) ?? .p1440
         pillCompact = defaults.bool(forKey: "pillCompact")
         if let saved = defaults.array(forKey: "pillCenter") as? [Double], saved.count == 2 {
@@ -209,6 +228,41 @@ enum PresetStore {
 
     static func sanitized(_ name: String) -> String {
         name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+    }
+}
+
+/// Export settings saved under a name (format, size, frame rate, quality…), one JSON file each.
+enum ExportPresetStore {
+    static var folder: URL {
+        let url = PresetStore.supportFolder.appendingPathComponent("Export Presets", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    struct Item: Identifiable {
+        let name: String
+        let settings: ExportSettings
+        var id: String { name }
+    }
+
+    static func all() -> [Item] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        return files.filter { $0.pathExtension == "json" }.compactMap { url in
+            guard let data = try? Data(contentsOf: url),
+                  let settings = try? LenientJSON.decode(ExportSettings.self, from: data, defaults: ExportSettings()) else { return nil }
+            return Item(name: url.deletingPathExtension().lastPathComponent, settings: settings)
+        }
+        .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    static func save(_ settings: ExportSettings, name: String) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(settings).write(to: folder.appendingPathComponent("\(PresetStore.sanitized(name)).json"), options: .atomic)
+    }
+
+    static func delete(name: String) {
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent("\(name).json"))
     }
 }
 

@@ -69,7 +69,9 @@ final class ProjectLibrary: ObservableObject {
     static func thumbnail(for folder: URL) async -> NSImage? {
         let thumbURL = folder.appendingPathComponent("thumbnail.jpg")
         if let image = NSImage(contentsOf: thumbURL) { return image }
-        let asset = AVURLAsset(url: folder.appendingPathComponent("screen.mov"))
+        // An opened video keeps its own file type.
+        let screen = (try? Project.load(from: folder))?.screenFileName ?? "screen.mov"
+        let asset = AVURLAsset(url: folder.appendingPathComponent(screen))
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 480, height: 480)
@@ -90,6 +92,7 @@ struct ProjectsWindow: View {
     @State private var trashing: ProjectSummary?
     @State private var showSupportBanner = Support.isBannerVisible
     @State private var showCombine = false
+    @State private var isDropTarget = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -106,6 +109,9 @@ struct ProjectsWindow: View {
                     symbolImage("film.stack", size: 48).font(.system(size: 40)).foregroundStyle(.secondary)
                     Text(library.projects.isEmpty ? "No recordings yet" : "No matches").font(.headline)
                     Text("Recordings are saved to \(AppSettings.shared.projectsFolder.path)").font(.caption).foregroundStyle(.secondary)
+                    if library.projects.isEmpty {
+                        Button("Open Video…") { VideoOpener.shared.choose() }.padding(.top, 6)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -126,6 +132,11 @@ struct ProjectsWindow: View {
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
+                    VideoOpener.shared.choose()
+                } label: { Label("Open Video", symbol: "film") }
+                    .toolbarButton()
+                    .tip("Edit an existing video (or drop one here)")
+                Button {
                     library.reload()
                 } label: { Label("Refresh", symbol: "arrow.clockwise") }
                     .toolbarButton()
@@ -144,7 +155,18 @@ struct ProjectsWindow: View {
             }
             .flatItems()
         }
+        .dropDestination(for: URL.self) { urls, _ in
+            let files = urls.filter { $0.isFileURL && !$0.hasDirectoryPath }
+            VideoOpener.shared.open(files)
+            return !files.isEmpty
+        } isTargeted: { isDropTarget = $0 }
+        .overlay {
+            if isDropTarget {
+                RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.accent, lineWidth: 2).padding(4).allowsHitTesting(false)
+            }
+        }
         .onAppear { library.reload() }
+        .onReceive(NotificationCenter.default.publisher(for: VideoOpener.didAddProject)) { _ in library.reload() }
         .sheet(isPresented: $showCombine) {
             CombineTakesSheet(library: library, isPresented: $showCombine) { folder in openWindow(value: folder) }
         }
@@ -288,21 +310,49 @@ private struct ProjectCard: View {
 }
 
 /// The standard macOS Settings window (⌘,), with toolbar tabs.
+/// Which Settings tab shows, so other windows can open the right one.
+@MainActor
+final class SettingsPages: ObservableObject {
+    static let shared = SettingsPages()
+    /// Dev hook: TAKESHOT_TEST_SETTINGS_TAB=ai opens on that tab.
+    @Published var current = ProcessInfo.processInfo.environment["TAKESHOT_TEST_SETTINGS_TAB"] ?? "general"
+}
+
 struct SettingsView: View {
+    @ObservedObject private var pages = SettingsPages.shared
+
     var body: some View {
-        TabView {
+        TabView(selection: $pages.current) {
             GeneralSettingsTab()
                 .tabItem { Label("General", symbol: "gearshape") }
+                .tag("general")
             RecordingSettingsTab()
                 .tabItem { Label("Recording", symbol: "record.circle") }
+                .tag("recording")
             NewProjectSettingsTab()
                 .tabItem { Label("New Projects", symbol: "doc.badge.plus") }
+                .tag("new")
             ShortcutsSettingsTab(store: .shared)
                 .tabItem { Label("Shortcuts", symbol: "keyboard") }
+                .tag("shortcuts")
             AccountsSettingsTab()
                 .tabItem { Label("Accounts", symbol: "person.crop.circle") }
+                .tag("accounts")
+            AIAppsSettingsTab()
+                .tabItem { Label("AI Apps", symbol: "link") }
+                .tag("ai")
         }
         .frame(width: 540)
+        .onAppear {
+            // Dev hook: TAKESHOT_TEST_SETTINGS_PICTURE=<file.png> draws this window there.
+            guard let path = ProcessInfo.processInfo.environment["TAKESHOT_TEST_SETTINGS_PICTURE"] else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                guard let view = NSApp.windows.filter({ $0.isVisible && $0.frame.width >= 540 }).max(by: { $0.frame.height < $1.frame.height })?.contentView?.superview,
+                      let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+                view.cacheDisplay(in: view.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+            }
+        }
     }
 }
 
@@ -364,6 +414,10 @@ private struct RecordingSettingsTab: View {
                 }
                 Toggle("High quality capture", isOn: $settings.highQualityCapture)
                     .help("Up to 4K with a higher bitrate")
+                Picker("Camera quality", selection: $settings.cameraQuality) {
+                    ForEach(CameraQuality.allCases) { Text($0.label).tag($0) }
+                }
+                .help("A camera that can't record this size uses its next size down")
                 Toggle("Record keystrokes", isOn: $settings.recordKeystrokes)
                     .help("Needed for shortcut overlays")
                 Toggle("Create automatic zooms from clicks", isOn: $settings.createAutomaticZooms)

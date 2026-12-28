@@ -4,6 +4,23 @@
 <dict>
 	<key>CFBundleDisplayName</key>
 	<string>Takeshot</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Video</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.apple.quicktime-movie</string>
+				<string>public.mpeg-4</string>
+				<string>com.apple.m4v-video</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleExecutable</key>
 	<string>Takeshot</string>
 	<key>CFBundleIconFile</key>
@@ -15,7 +32,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.4.4</string>
+	<string>0.4.5</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -28,7 +45,7 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>8</string>
+	<string>9</string>
 	<key>DonateURL</key>
 	<string>https://buymeacoffee.com/touchdesign</string>
 	<key>DropboxAppKey</key>
@@ -40,7 +57,7 @@
 	<key>LSUIElement</key>
 	<false/>
 	<key>NSCameraUsageDescription</key>
-	<string>Takeshot records your webcam so it can composite a webcam bubble onto your screen recordings.</string>
+	<string>Takeshot records your webcam to show you in your recordings, and the screen of an iPhone or iPad you connect by cable.</string>
 	<key>NSCameraUseContinuityCameraDeviceType</key>
 	<true/>
 	<key>NSHighResolutionCapable</key>

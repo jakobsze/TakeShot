@@ -467,6 +467,10 @@ private struct CursorInspector: View {
     var body: some View {
         let style = model.project.style
         Group {
+            if model.events.isEmpty {
+                Text("This video has no separate cursor to change; any cursor you see is part of the picture. These settings work on recordings of your Mac’s screen.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             Toggle("Hide cursor", isOn: styleBinding(model, \.hideCursor))
             Group2(title: "Appearance") {
                 Picker("Style", selection: styleBinding(model, \.cursorStyle)) {
@@ -557,7 +561,7 @@ private struct ZoomInspector: View {
                 Text("\(model.project.zoomRanges.count) zoom\(model.project.zoomRanges.count == 1 ? "" : "s") in this project. Click the purple track on the timeline to add one; select one to edit it.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 HStack {
-                    Button("Regenerate from clicks") { model.regenerateAutoZooms() }
+                    Button("Regenerate from clicks") { model.regenerateAutoZooms() }.disabled(model.events.isEmpty)
                     Button("Remove all", role: .destructive) { model.removeAllZooms() }
                         .disabled(model.project.zoomRanges.isEmpty)
                 }
@@ -644,8 +648,17 @@ private struct CameraInspector: View {
                     }
                     Toggle("Auto-frame (keep face centred)", isOn: styleBinding(model, \.cameraAutoFrame))
                     LabeledSlider(label: "Camera zoom", value: styleBinding(model, \.cameraZoom), range: 1...2.5, format: "%.1fx")
-                    Toggle("Remove background", isOn: styleBinding(model, \.cameraRemoveBackground))
-                        .help("Cuts you out of your surroundings using on-device person segmentation")
+                    Picker("Background", selection: Binding(
+                        get: { CameraBackgroundMode(style) },
+                        set: { mode in model.updateStyle { mode.apply(to: &$0) } }
+                    )) {
+                        ForEach(CameraBackgroundMode.allCases, id: \.self) { Text($0.label).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .help("Blur the room behind you, or cut yourself out of it. Done on this Mac.")
+                    if CameraBackgroundMode(style) == .blur {
+                        LabeledSlider(label: "Background blur", value: styleBinding(model, \.cameraBackgroundBlur), range: 0.05...1)
+                    }
                     if style.cameraRemoveBackground {
                         Text("Shows just you, trimmed to the camera shape. The shadow follows your outline; the border is off.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -699,7 +712,7 @@ private struct AudioInspector: View {
                         let panel = NSOpenPanel()
                         panel.allowedContentTypes = [.audio]
                         if panel.runModal() == .OK, let url = panel.url {
-                            model.updateStyle { $0.backgroundMusicPath = url.path }
+                            model.setBackgroundMusic(url)
                         }
                     }
                     if style.backgroundMusicPath != nil {
@@ -711,6 +724,11 @@ private struct AudioInspector: View {
                 if style.backgroundMusicPath != nil {
                     Toggle("Mute", isOn: styleBinding(model, \.muteBackgroundMusic))
                     LabeledSlider(label: "Volume", value: styleBinding(model, \.backgroundMusicVolume), range: 0...1)
+                    Toggle("Quieter when someone speaks", isOn: styleBinding(model, \.duckMusic))
+                        .help("Follows the microphone, or the recording's own sound when there is no microphone")
+                    if style.duckMusic {
+                        LabeledSlider(label: "Lower by", value: styleBinding(model, \.duckMusicBy), range: 3...30, format: "%.0f", suffix: "dB")
+                    }
                 }
             }
             Group2(title: "Click sounds") {
@@ -797,7 +815,6 @@ private struct CaptionsInspector: View {
         Group {
             Group2(title: "Captions") {
                 Toggle("Show captions", isOn: styleBinding(model, \.showCaptions))
-                LabeledSlider(label: "Size", value: styleBinding(model, \.captionsSize), range: 0.5...2.5, format: "%.1fx")
                 HStack {
                     Button(model.project.captions.isEmpty ? "Generate captions" : "Regenerate") { model.generateCaptions() }
                         .disabled(!(model.project.hasMicrophone || model.project.hasSystemAudio) || model.busyMessage != nil)
@@ -817,24 +834,29 @@ private struct CaptionsInspector: View {
                     }
                 }
                 WhisperControls()
-                ForEach(model.project.captions) { caption in
-                    HStack(alignment: .top, spacing: 6) {
-                        Text(formatTime(model.renderState.clipMap.outputTimeClamped(atSource: caption.start), tenths: false))
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                            .frame(width: 34, alignment: .leading)
-                            .onTapGesture { model.seek(to: model.renderState.clipMap.outputTimeClamped(atSource: caption.start)) }
-                        TextField("", text: Binding(get: { caption.text }, set: { model.updateCaption(caption.id, text: $0) }), axis: .vertical)
-                            .textFieldStyle(.plain)
-                            .font(.callout)
-                            .labelsHidden()
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Button { model.deleteCaption(caption.id) } label: { symbolImage("minus.circle") }
-                            .buttonStyle(.borderless)
-                            .tip("Delete this caption")
+            }
+            if style.showCaptions { CaptionStyleSection(model: model) }
+            if !model.project.captions.isEmpty {
+                Group2(title: "Caption text") {
+                    ForEach(model.project.captions) { caption in
+                        HStack(alignment: .top, spacing: 6) {
+                            Text(formatTime(model.renderState.clipMap.outputTimeClamped(atSource: caption.start), tenths: false))
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                .frame(width: 34, alignment: .leading)
+                                .onTapGesture { model.seek(to: model.renderState.clipMap.outputTimeClamped(atSource: caption.start)) }
+                            TextField("", text: Binding(get: { caption.text }, set: { model.updateCaption(caption.id, text: $0) }), axis: .vertical)
+                                .textFieldStyle(.plain)
+                                .font(.callout)
+                                .labelsHidden()
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button { model.deleteCaption(caption.id) } label: { symbolImage("minus.circle") }
+                                .buttonStyle(.borderless)
+                                .tip("Delete this caption")
+                        }
+                        .padding(4)
+                        .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(model.selection == .caption(caption.id) ? Theme.accent.opacity(0.15) : .clear))
                     }
-                    .padding(4)
-                    .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(model.selection == .caption(caption.id) ? Theme.accent.opacity(0.15) : .clear))
                 }
             }
             // Needs word timings, which only generated captions have.
@@ -872,7 +894,7 @@ private struct CaptionsInspector: View {
                 .controlSize(.small)
             }
             Group2(title: "Masks") {
-                Text("Blur, pixelate or spotlight part of the screen:").font(.callout).foregroundStyle(.secondary)
+                Text("Blur, pixelate, cover or spotlight part of the screen:").font(.callout).foregroundStyle(.secondary)
                 HStack {
                     ForEach(MaskKind.allCases, id: \.self) { kind in
                         Button(kind.label) { model.addMask(kind: kind) }.controlSize(.small)
@@ -881,6 +903,8 @@ private struct CaptionsInspector: View {
             }
         }
         .sheet(isPresented: $showTranscript) { TranscriptView(model: model, isPresented: $showTranscript) }
+        // Dev hook: TAKESHOT_TEST_TRANSCRIPT_SHEET=1 opens the transcript with the captions tab.
+        .onAppear { if ProcessInfo.processInfo.environment["TAKESHOT_TEST_TRANSCRIPT_SHEET"] == "1" { showTranscript = true } }
         .sheet(item: $aiTask) { task in
             AIResultView(task: task, state: model.renderState, projectName: model.project.name,
                          isPresented: Binding(get: { aiTask != nil }, set: { if !$0 { aiTask = nil } }))
@@ -1205,7 +1229,7 @@ private struct SelectionInspector: View {
                 liveZoomScale.update(id: zoom.id, value: v)
                 model.showZoomInPreview(zoom.id)
                 model.updateZoom(zoom.id, coalesce: "scale") { $0.scale = v }
-            }), range: 1.1...5, format: "%.1fx")
+            }), range: 1...5, format: "%.2fx")
             LabeledSlider(label: "Zoom blur", value: Binding(
                 get: { zoom.zoomBlur ?? model.project.style.motionBlurZoom },
                 set: { v in model.updateZoom(zoom.id, coalesce: "zoomBlur") { $0.zoomBlur = v } }), range: 0...1)
@@ -1247,7 +1271,13 @@ private struct SelectionInspector: View {
                 ForEach(MaskKind.allCases, id: \.self) { Text($0.label).tag($0) }
             }
             .pickerStyle(.segmented)
-            LabeledSlider(label: "Strength", value: Binding(get: { mask.intensity }, set: { v in model.updateMask(mask.id, coalesce: "int") { $0.intensity = v } }), range: 0...1)
+            if mask.kind == .solid {
+                ColorPicker("Colour", selection: Binding(get: { Color(hex: mask.colorHex ?? "000000") }, set: { v in model.updateMask(mask.id, coalesce: "color") { $0.colorHex = v.toHex() } }), supportsOpacity: false)
+                Text("Nothing under a solid cover can be read in the exported video. Best for passwords and keys.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                LabeledSlider(label: "Strength", value: Binding(get: { mask.intensity }, set: { v in model.updateMask(mask.id, coalesce: "int") { $0.intensity = v } }), range: 0...1)
+            }
             Text("Drag it on the preview to move it, or a corner to resize it.").font(.caption).foregroundStyle(.secondary)
                 .onAppear { model.showMaskInPreview(mask.id) }
             timeRangeFields(start: mask.start, end: mask.end) { s, e in model.updateMask(mask.id, coalesce: "times") { $0.start = s; $0.end = e } }
@@ -1471,5 +1501,130 @@ struct CustomSizeFields: View {
         .font(.callout)
         Text("The video is exported at exactly this size.")
             .font(.caption).foregroundStyle(.secondary)
+    }
+}
+
+/// How captions look: ready-made looks first, then every setting.
+private struct CaptionStyleSection: View {
+    @ObservedObject var model: EditorModel
+    @State private var families: [String] = []
+
+    var body: some View {
+        let style = model.project.style
+        Group2(title: "Caption style") {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                ForEach(CaptionLook.allCases) { look in
+                    CaptionLookButton(look: look, selected: look.matches(style)) { model.updateStyle { look.apply(to: &$0) } }
+                }
+            }
+            LabeledSlider(label: "Size", value: styleBinding(model, \.captionsSize), range: 0.5...2.5, format: "%.1fx")
+            Picker("Font", selection: styleBinding(model, \.captionFontName)) {
+                Text("System").tag("")
+                if !style.captionFontName.isEmpty, !families.contains(style.captionFontName) {
+                    Text(style.captionFontName).tag(style.captionFontName) // saved font that isn't installed here
+                }
+                Divider()
+                ForEach(families, id: \.self) { Text($0).tag($0) }
+            }
+            .onAppear { if families.isEmpty { families = BrandFont.families } }
+            Picker("Weight", selection: styleBinding(model, \.captionWeight)) {
+                ForEach(CaptionWeight.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            Toggle("Capital letters", isOn: styleBinding(model, \.captionUppercase))
+            ColorPicker("Text colour", selection: styleColorBinding(model, \.captionColorHex), supportsOpacity: false)
+            ColorPicker("Background colour", selection: styleColorBinding(model, \.captionBackgroundHex), supportsOpacity: false)
+                .help("Also the colour of the outline")
+            LabeledSlider(label: "Background", value: styleBinding(model, \.captionBackgroundOpacity), range: 0...1)
+            LabeledSlider(label: "Outline", value: styleBinding(model, \.captionOutline), range: 0...1)
+        }
+        Group2(title: "Caption position") {
+            Picker("Height", selection: styleBinding(model, \.captionVertical)) {
+                ForEach(CaptionVertical.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            Picker("Side", selection: styleBinding(model, \.captionHorizontal)) {
+                ForEach(CaptionHorizontal.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            if style.captionVertical != .middle {
+                LabeledSlider(label: "Distance from edge", value: styleBinding(model, \.captionOffset), range: 0...0.4)
+            }
+        }
+        Group2(title: "Spoken word and animation") {
+            Picker("Highlight word", selection: styleBinding(model, \.captionHighlight)) {
+                ForEach(CaptionHighlight.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            if style.captionHighlight != .none {
+                ColorPicker("Highlight colour", selection: styleColorBinding(model, \.captionHighlightHex), supportsOpacity: false)
+                if model.project.captions.contains(where: { $0.words == nil }) {
+                    Text("Captions you typed or imported have no word times, so the highlight follows the length of the words.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Picker("Show at a time", selection: styleBinding(model, \.captionAmount)) {
+                ForEach(CaptionAmount.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            Picker("Animation", selection: styleBinding(model, \.captionAnimation)) {
+                ForEach(CaptionAnimation.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+        }
+    }
+}
+
+/// A caption look drawn by the same code as the video.
+private struct CaptionLookButton: View {
+    let look: CaptionLook
+    let selected: Bool
+    let action: () -> Void
+
+    private static let samples: [CaptionLook: CGImage] = Dictionary(uniqueKeysWithValues: CaptionLook.allCases.compactMap { look in
+        var style = StyleConfig()
+        look.apply(to: &style)
+        let tokens = [CaptionRenderer.Token(text: "Your", glue: "", start: 0), CaptionRenderer.Token(text: "words", glue: " ", start: 1)]
+        return CaptionRenderer.image(tokens, active: style.captionHighlight == .none ? nil : 1, style: style, fontSize: 30, maxWidth: 600).map { (look, $0) }
+    })
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(LinearGradient(colors: [Color(hex: "5B6B8C"), Color(hex: "8C7A9E")], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    if let image = Self.samples[look] { Image(decorative: image, scale: 2) }
+                }
+                .frame(height: 52)
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(selected ? Theme.accent : .clear, lineWidth: 2))
+                Text(look.label).font(.caption).foregroundStyle(selected ? .primary : .secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(look.label) caption look")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// What happens to the room behind the person in the camera picture.
+private enum CameraBackgroundMode: CaseIterable {
+    case keep, blur, remove
+
+    init(_ style: StyleConfig) {
+        self = style.cameraRemoveBackground ? .remove : style.cameraBackgroundBlur > 0.001 ? .blur : .keep
+    }
+
+    var label: String {
+        switch self {
+        case .keep: return "As recorded"
+        case .blur: return "Blur"
+        case .remove: return "Remove"
+        }
+    }
+
+    func apply(to style: inout StyleConfig) {
+        style.cameraRemoveBackground = self == .remove
+        style.cameraBackgroundBlur = self == .blur ? 0.5 : 0
     }
 }

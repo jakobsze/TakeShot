@@ -8,7 +8,7 @@ struct AddBar: View {
     var columns: Int = 1
     @State private var hovered: String?
 
-    static let itemHeight: CGFloat = 34
+    static let itemHeight: CGFloat = 31
     static let separatorHeight: CGFloat = 9
 
     /// The bar's height for a number of columns.
@@ -21,6 +21,8 @@ struct AddBar: View {
     fileprivate struct Item: Identifiable {
         let id: String
         let symbol: String
+        /// Instead of "Add … at the playhead".
+        var tip: String?
         let action: () -> Void
     }
 
@@ -32,7 +34,9 @@ struct AddBar: View {
              Item(id: "Caption", symbol: "captions.bubble") { model.addCaption() }],
             [Item(id: "Blur", symbol: "drop.halffull") { model.addMask(kind: .blur) },
              Item(id: "Pixelate", symbol: "square.grid.3x3") { model.addMask(kind: .pixelate) },
-             Item(id: "Spotlight", symbol: "light.max") { model.addMask(kind: .highlight) }],
+             Item(id: "Solid cover", symbol: "square.fill") { model.addMask(kind: .solid) },
+             Item(id: "Spotlight", symbol: "light.max") { model.addMask(kind: .highlight) },
+             Item(id: "Find private details", symbol: "eye.slash", tip: "Find private details and cover them") { model.showPrivateDetails = true }],
         ]
         if model.project.hasCameraVideo {
             g.append([Item(id: "Layout: camera only", symbol: "person.crop.square") { model.addLayout(kind: .cameraOnly) },
@@ -78,8 +82,8 @@ struct AddBar: View {
                     .onHover { inside in
                         if inside { hovered = item.id } else if hovered == item.id { hovered = nil }
                     }
-                    .tip("Add \(item.id.lowercased().replacingOccurrences(of: "…", with: "")) at the playhead", beside: true)
-                    .accessibilityLabel("Add \(item.id)")
+                    .tip(item.tip ?? "Add \(item.id.lowercased().replacingOccurrences(of: "…", with: "")) at the playhead", beside: true)
+                    .accessibilityLabel(item.tip ?? "Add \(item.id)")
     }
 }
 

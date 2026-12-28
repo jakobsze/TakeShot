@@ -107,12 +107,25 @@ struct AddToLibraryTile: View {
 /// `Form` measures its height lazily, so the whole panel jumped while a colour
 /// was being picked or a swatch was added; fixed rows always have the same,
 /// known height.
+///
+/// `columns` is the number at the panel's usual width; a wider panel fits more of about the same size.
+/// Worked out from the panel's width, not measured: measuring inside the form is what made it jump.
 struct SwatchGrid: View {
     var columns: Int
     var spacing: CGFloat = 6
     var cells: [AnyView]
+    @Environment(\.inspectorWidth) private var inspectorWidth
+
+    static func columns(_ usual: Int, spacing: CGFloat = 6, panel: Double) -> Int {
+        /// The form's margins on both sides.
+        let margins = 60.0
+        /// They may get a tenth smaller, so a new column appears after a short drag.
+        let cell = (PanelSize.inspectorDefault - margins + spacing) / Double(usual) * 0.9
+        return max(usual, Int((panel - margins + spacing) / cell + 0.001))
+    }
 
     var body: some View {
+        let columns = Self.columns(columns, spacing: spacing, panel: inspectorWidth)
         let rows = (cells.count + columns - 1) / columns
         Grid(horizontalSpacing: spacing, verticalSpacing: spacing) {
             ForEach(0..<rows, id: \.self) { row in

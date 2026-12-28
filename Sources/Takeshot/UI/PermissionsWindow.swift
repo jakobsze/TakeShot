@@ -29,7 +29,7 @@ enum Permission: String, CaseIterable, Identifiable {
         case .screen: return "Captures your screen, a window or an area."
         case .accessibility: return "Follows your cursor and clicks for smooth cursor and automatic zooms."
         case .inputMonitoring: return "Shows the keys you press in the video."
-        case .camera: return "Only if you record yourself."
+        case .camera: return "Only if you record yourself, or an iPhone connected by cable."
         case .microphone: return "Only if you record your voice."
         }
     }

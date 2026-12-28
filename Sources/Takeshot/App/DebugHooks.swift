@@ -216,6 +216,67 @@ enum DebugHooks {
                 exit(1)
             }
         }
+        // TAKESHOT_TEST_PRIVATE_TEXT=<file>: log what is found in each of its lines and quit.
+        if let path = ProcessInfo.processInfo.environment["TAKESHOT_TEST_PRIVATE_TEXT"] {
+            for line in ((try? String(contentsOfFile: path, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init) {
+                print("PRIVATE\t\(line)\t" + PrivateDetails.find(in: line).map { "\($0.kind.rawValue)=\(line[$0.range])" }.joined(separator: "|"))
+            }
+            exit(0)
+        }
+        // TAKESHOT_TEST_PRIVATE=<project>: find private details, log them with their places and times, cover
+        // them all (TAKESHOT_TEST_PRIVATE_COVER=blur|pixelate|solid) in the project, look again and quit.
+        if let path = ProcessInfo.processInfo.environment["TAKESHOT_TEST_PRIVATE"] {
+            let kind = MaskKind(rawValue: ProcessInfo.processInfo.environment["TAKESHOT_TEST_PRIVATE_COVER"] ?? "") ?? .solid
+            Task {
+                do {
+                    let folder = URL(fileURLWithPath: path)
+                    let model = try await EditorModel.load(folder: folder)
+                    let url = folder.appendingPathComponent(model.project.screenFileName)
+                    let began = CACurrentMediaTime()
+                    let found = try await PrivateDetailScanner.scan(url: url, duration: model.project.duration) { _ in }
+                    print("PRIVATETEST: \(found.count) found in \(String(format: "%.1f", CACurrentMediaTime() - began)) s for \(model.project.duration) s of video")
+                    for f in found {
+                        print("PRIVATETEST: \(f.kind.rawValue)\t\(f.text)\tpicture=\(f.picture != nil)")
+                        for s in f.spans { print(String(format: "  %.2f-%.2f x=%.3f y=%.3f w=%.3f h=%.3f", s.start, s.end, s.rect.minX, s.rect.minY, s.rect.width, s.rect.height)) }
+                    }
+                    model.cover(model.uncovered(found), with: kind)
+                    print("PRIVATETEST: covers=\(model.project.masks.count) left=\(model.uncovered(found).count)")
+                    try model.project.save(to: folder)
+                } catch {
+                    print("PRIVATETEST: FAILED \(error)")
+                }
+                exit(0)
+            }
+            return true
+        }
+        // TAKESHOT_TEST_IMPORT="<video>|<video>…" TAKESHOT_TEST_IMPORT_OUT=<folder>: make projects from videos (all at
+        // once), log each folder or error and quit. TAKESHOT_TEST_IMPORT_CANCEL=<s> cancels them after that long.
+        if let list = ProcessInfo.processInfo.environment["TAKESHOT_TEST_IMPORT"],
+           let out = ProcessInfo.processInfo.environment["TAKESHOT_TEST_IMPORT_OUT"] {
+            let cancelAfter = ProcessInfo.processInfo.environment["TAKESHOT_TEST_IMPORT_CANCEL"].flatMap(Double.init)
+            Task {
+                await withTaskGroup(of: Void.self) { group in
+                    for path in list.split(separator: "|").map(String.init) {
+                        group.addTask {
+                            let url = URL(fileURLWithPath: path)
+                            do {
+                                let folder = try await VideoImporter.makeProject(from: url, in: URL(fileURLWithPath: out), style: StyleConfig())
+                                NSLog("IMPORTTEST: \(url.lastPathComponent) -> \(folder.lastPathComponent)")
+                            } catch {
+                                NSLog("IMPORTTEST: \(url.lastPathComponent) FAILED \(error.localizedDescription)")
+                            }
+                        }
+                    }
+                    if let cancelAfter {
+                        try? await Task.sleep(nanoseconds: UInt64(cancelAfter * 1_000_000_000))
+                        group.cancelAll()
+                    }
+                }
+                NSLog("IMPORTTEST: done")
+                exit(0)
+            }
+            return true
+        }
         // TAKESHOT_TEST_MERGE="<take>|<take>…" TAKESHOT_TEST_MERGE_OUT=<new folder>: combine takes and quit.
         if let list = ProcessInfo.processInfo.environment["TAKESHOT_TEST_MERGE"],
            let out = ProcessInfo.processInfo.environment["TAKESHOT_TEST_MERGE_OUT"] {

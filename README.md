@@ -72,24 +72,22 @@ video straight to your own Google Drive or Dropbox.
 
 ![Selecting a zoom on the timeline and changing how close it gets](.github/media/editor.gif)
 
-## Coming in the next version
-
-These work already and are being tested. They aren't in the download above yet.
+## New in 0.4.5
 
 - **Edit with Claude or ChatGPT.** Connect an AI app and ask in plain words: "Cut the silences, zoom in where I
   click, and export it." It works on your Mac through MCP, and every edit can be undone. It's off until you turn it
   on. What the AI reads or looks at (pictures from the video, transcripts, names) is sent to that AI company; the
   recording itself stays on your Mac.
 - **Find private details.** Takeshot looks for passwords, keys, card numbers, emails and phone numbers in the
-  video and covers the ones you choose, also while they scroll. Check the result before you share it.
+  video and covers the ones you choose, also while they scroll. It can miss some, so check the result before you share it.
 - **Record an iPhone or iPad** over its cable, with sound.
 - **Open a video you already have** and edit it like a recording.
 - **Caption styles.** Four ready-made looks, plus your own font, colours, position and animation, and the spoken
   word lit up.
 - **Music that makes room for your voice.** It gets quieter while you speak.
 - **Better camera.** Up to 4K if your camera can do it, and a blurred background behind you.
-- **Smaller things.** A solid cover next to blur and pixelate, export presets, panels you can resize, and zooms
-  that last as long as you hold the button.
+
+Everything else is in the [changelog](https://takeshot.co/changelog.html).
 
 ## Install
 
@@ -125,6 +123,8 @@ After you allow Screen Recording, macOS may ask you to quit and reopen Takeshot.
 <summary><strong>Recording</strong></summary>
 
 - A display, a window or an area, with camera, microphone and system audio
+- An iPhone or iPad connected with its cable, with sound
+- Or open an MP4 or MOV you already have
 - Pause, resume, restart or discard while recording
 - A small recording pill you can dock to any edge or corner of the screen
 - Recordings are saved to `~/Movies/Takeshot`
@@ -137,8 +137,11 @@ After you allow Screen Recording, macOS may ask you to quit and reopen Takeshot.
 - Automatic zooms that follow your clicks, plus zooms you add yourself
 - A smooth, resizable cursor in several styles
 - Camera bubble, wallpapers, your own pictures and videos, rounded corners and shadows
-- Text, arrows and pictures (also animated GIFs), plus blur, pixelate and spotlight, moved and resized
+- Text, arrows and pictures (also animated GIFs), plus blur, pixelate, solid covers and spotlight, moved and resized
   right on the preview
+- Find private details in the video and cover the ones you choose
+- Background music that gets quieter while you speak
+- Panels you can resize
 - Logo, intro and outro cards, and device frames (also your own)
 - Split, cut and change the speed
 
@@ -149,6 +152,7 @@ After you allow Screen Recording, macOS may ask you to quit and reopen Takeshot.
 
 - Made on your Mac, and you can edit, import and export them (SRT, VTT)
 - Cut the video by editing the transcript
+- Four ready-made styles, or your own font, colours, position and animation
 - Optional speech model, downloaded once (264 MB), for better captions in 99 languages
 
 </details>
@@ -158,7 +162,17 @@ After you allow Screen Recording, macOS may ask you to quit and reopen Takeshot.
 
 - MP4, MOV (including ProRes and transparent backgrounds), GIF or animated PNG
 - Up to 4K at 60 fps
+- Export presets
 - Optional upload to your own Google Drive or Dropbox, with a link to copy
+
+</details>
+
+<details>
+<summary><strong>AI apps</strong></summary>
+
+- Connect Claude, ChatGPT or another app that works with MCP, in Settings → AI Apps
+- Off until you turn it on; starting recordings is a separate switch
+- An AI app can't delete recordings or upload anything through Takeshot
 
 </details>
 

@@ -2,6 +2,30 @@ import Foundation
 import AVFoundation
 import QuartzCore
 
+/// The largest picture to ask a camera for. A camera that can't do it gives its next size down.
+enum CameraQuality: Int, CaseIterable, Identifiable {
+    case p720 = 720, p1080 = 1080, p2160 = 2160
+    var id: Int { rawValue }
+    static let key = "cameraQuality"
+
+    /// Read straight from the defaults: the capture queue needs it too.
+    static var current: CameraQuality { CameraQuality(rawValue: UserDefaults.standard.integer(forKey: key)) ?? .p1080 }
+
+    var label: String {
+        switch self {
+        case .p720: return "720p (lightest)"
+        case .p1080: return "1080p"
+        case .p2160: return "Highest, up to 4K"
+        }
+    }
+
+    /// Largest first.
+    var presets: [AVCaptureSession.Preset] {
+        let all: [(Int, AVCaptureSession.Preset)] = [(2160, .hd4K3840x2160), (1080, .hd1920x1080), (720, .hd1280x720)]
+        return all.filter { $0.0 <= rawValue }.map(\.1)
+    }
+}
+
 /// Owns the single AVCaptureSession used for the camera preview bubble *and*
 /// for recording camera/microphone to webcam.mov, so the camera is never
 /// contended between two sessions.
@@ -34,6 +58,7 @@ final class WebcamCaptureEngine: NSObject, @unchecked Sendable {
     private let dataQueue = DispatchQueue(label: "webcam.data.queue", qos: .userInitiated)
     private var currentCameraID: String?
     private var currentMicID: String?
+    private var currentQuality: CameraQuality?
     private var outputsAdded = false
 
     /// One output file (camera video or microphone audio). Camera and mic
@@ -87,6 +112,7 @@ final class WebcamCaptureEngine: NSObject, @unchecked Sendable {
             types += [.continuityCamera, .external]
         }
         return AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .video, position: .unspecified).devices
+            .filter { !PhoneDevices.isPhoneScreen($0) }
     }
 
     static func availableMicrophones() -> [AVCaptureDevice] {
@@ -102,11 +128,16 @@ final class WebcamCaptureEngine: NSObject, @unchecked Sendable {
     func configure(cameraID: String?, microphoneID: String?, completion: (() -> Void)? = nil) {
         sessionQueue.async { [self] in
             defer { completion?() }
+            let quality = CameraQuality.current
+            // A camera that is already on switches size here, but never in the middle of a take.
             let unchanged = cameraID == currentCameraID && microphoneID == currentMicID
+                && (cameraID == nil || quality == currentQuality || dataQueue.sync { videoWriter?.writer != nil })
             if unchanged && (session.isRunning || (cameraID == nil && microphoneID == nil)) { return }
             session.beginConfiguration()
             if !unchanged {
                 for input in session.inputs { session.removeInput(input) }
+                // A camera that can't do the previous one's size would be refused as an input.
+                if session.canSetSessionPreset(.high) { session.sessionPreset = .high }
                 if let cameraID, let device = AVCaptureDevice(uniqueID: cameraID) {
                     do {
                         let input = try AVCaptureDeviceInput(device: device)
@@ -143,8 +174,9 @@ final class WebcamCaptureEngine: NSObject, @unchecked Sendable {
                 if session.canAddOutput(audioOutput) { session.addOutput(audioOutput) }
                 outputsAdded = true
             }
-            if session.canSetSessionPreset(.hd1280x720) { session.sessionPreset = .hd1280x720 }
+            if let preset = quality.presets.first(where: { session.canSetSessionPreset($0) }) { session.sessionPreset = preset }
             session.commitConfiguration()
+            currentQuality = quality
             currentCameraID = cameraID
             currentMicID = microphoneID
             if cameraID == nil && microphoneID == nil {
@@ -152,6 +184,15 @@ final class WebcamCaptureEngine: NSObject, @unchecked Sendable {
             } else if !session.isRunning {
                 session.startRunning()
             }
+        }
+    }
+
+    /// The camera size setting changed: a camera that is on for the preview switches right away,
+    /// so a recording never starts while it is still changing size.
+    func qualityChanged() {
+        sessionQueue.async { [self] in
+            guard session.isRunning, let currentCameraID else { return }
+            configure(cameraID: currentCameraID, microphoneID: currentMicID)
         }
     }
 
@@ -249,11 +290,11 @@ final class WebcamCaptureEngine: NSObject, @unchecked Sendable {
     /// and input events use). Continuity Camera iPhones were observed
     /// stamping frames on their own clock (days off), so implausible
     /// timestamps fall back to arrival time.
-    private func hostPTS(_ pts: CMTime) -> CMTime {
+    static func hostPTS(_ pts: CMTime, clock: CMClock?) -> CMTime {
         let host = CMClockGetHostTimeClock()
         let now = CMClockGetTime(host)
         var converted = pts
-        if #available(macOS 12.3, *), let clock = session.synchronizationClock {
+        if let clock {
             converted = CMSyncConvertTime(pts, from: clock, to: host)
         }
         let drift = abs(CMTimeGetSeconds(CMTimeSubtract(now, converted)))
@@ -304,7 +345,7 @@ final class WebcamCaptureEngine: NSObject, @unchecked Sendable {
         let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
         if paused { return }
         // Shift onto the host clock and remove paused time in one retime.
-        let target = CMTimeSubtract(hostPTS(pts), pausedOffset)
+        let target = CMTimeSubtract(Self.hostPTS(pts, clock: session.synchronizationClock), pausedOffset)
         let shift = CMTimeSubtract(pts, target)
         let sample = shift == .zero ? buffer : (Self.retimed(buffer, by: shift) ?? buffer)
         let samplePTS = CMSampleBufferGetPresentationTimeStamp(sample)
@@ -336,7 +377,7 @@ final class WebcamCaptureEngine: NSObject, @unchecked Sendable {
         }
     }
 
-    private static func retimed(_ buffer: CMSampleBuffer, by offset: CMTime) -> CMSampleBuffer? {
+    static func retimed(_ buffer: CMSampleBuffer, by offset: CMTime) -> CMSampleBuffer? {
         var count: CMItemCount = 0
         CMSampleBufferGetSampleTimingInfoArray(buffer, entryCount: 0, arrayToFill: nil, entriesNeededOut: &count)
         guard count > 0 else { return nil }

@@ -5,7 +5,7 @@ import AppKit
 /// a launcher or a shell (`open takeshot://record`):
 ///
 /// - `takeshot://record` starts a recording with the pill's current choices
-///   (`?source=display|window|area` picks the source first)
+///   (`?source=display|window|area|iphone` picks the source first)
 /// - `takeshot://stop`, `takeshot://toggle`, `takeshot://pause`,
 ///   `takeshot://resume`, `takeshot://cancel`
 /// - `takeshot://recordings` shows the Recordings window

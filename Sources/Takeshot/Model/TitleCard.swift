@@ -77,7 +77,7 @@ enum BrandFont {
     static func font(family: String, size: CGFloat, weight: NSFont.Weight) -> NSFont {
         guard !family.isEmpty else { return NSFont.systemFont(ofSize: size, weight: weight) }
         // NSFontManager weights run 0…15; 5 is regular, 9 bold.
-        let w: Int = weight == .bold ? 9 : weight == .semibold ? 8 : weight == .medium ? 6 : 5
+        let w: Int = weight == .heavy ? 11 : weight == .bold ? 9 : weight == .semibold ? 8 : weight == .medium ? 6 : 5
         if let f = NSFontManager.shared.font(withFamily: family, traits: [], weight: w, size: size) { return f }
         if let f = NSFont(name: family, size: size) { return f }
         return NSFont.systemFont(ofSize: size, weight: weight)

@@ -12,7 +12,7 @@ enum CaptionFiles {
 
     static func cues(state: RenderState) -> [Cue] {
         let map = state.clipMap
-        return state.project.captions.sorted { $0.start < $1.start }.compactMap { caption in
+        return state.captions.sorted { $0.start < $1.start }.compactMap { caption in
             let a = map.outputTimeClamped(atSource: caption.start)
             let b = map.outputTimeClamped(atSource: caption.end)
             let text = caption.text.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -10,6 +10,8 @@ enum CaptureSource {
     /// matching `SCDisplay.frame`'s convention), as produced by
     /// `AreaSelectionOverlay`.
     case area(display: SCDisplay, rect: CGRect)
+    /// An iPhone or iPad connected by cable; recorded by `PhoneCaptureEngine`.
+    case phone(PhoneDevice)
 }
 
 /// Captures a display, a single window or an area via ScreenCaptureKit and
@@ -19,7 +21,7 @@ enum CaptureSource {
 /// be smoothed, resized and click-animated. This app's own windows (control
 /// bar, recording widget, camera preview) are excluded from display/area
 /// captures too.
-final class ScreenCaptureEngine: NSObject {
+final class ScreenCaptureEngine: NSObject, ScreenRecorder {
     enum EngineError: Error {
         case noDisplay
         case writerSetupFailed
@@ -162,6 +164,8 @@ final class ScreenCaptureEngine: NSObject {
             let scale = CGFloat(filter.pointPixelScale)
             (pixelWidth, pixelHeight) = Self.cappedSize(width: max(2, Int((rect.width * scale).rounded())), height: max(2, Int((rect.height * scale).rounded())), maxDimension: maxDimension)
             areaSourceRect = rect
+        case .phone:
+            throw EngineError.noDisplay
         }
 
         let config = SCStreamConfiguration()

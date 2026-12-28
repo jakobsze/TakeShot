@@ -55,23 +55,26 @@ final class ProjectLoader: ObservableObject {
     @Published var error: String?
 
     init(folder: URL) {
-        let key = folder.standardizedFileURL.path
-        if let cached = editorModelCache[key] {
+        if let cached = editorModelCache[folder.standardizedFileURL.path] {
             model = cached
             return
         }
+        Task {
+            do { model = try await Self.shared(folder: folder) } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    /// The one model for a project: the editor and AI apps edit the same one, so each sees the other's changes.
+    static func shared(folder: URL) async throws -> EditorModel {
+        let key = folder.standardizedFileURL.path
+        if let cached = editorModelCache[key] { return cached }
         let task = editorModelLoads[key] ?? Task { try await EditorModel.load(folder: folder) }
         editorModelLoads[key] = task
-        Task {
-            do {
-                let created = try await task.value
-                editorModelCache[key] = created
-                model = created
-            } catch {
-                self.error = error.localizedDescription
-            }
-            editorModelLoads[key] = nil
-        }
+        defer { editorModelLoads[key] = nil }
+        let created = try await task.value
+        if let cached = editorModelCache[key] { return cached }
+        editorModelCache[key] = created
+        return created
     }
 
     static func evict(folder: URL) {
@@ -93,10 +96,19 @@ private struct EditorContentView: View {
     /// Dev hook: TAKESHOT_TEST_CUSTOM_SIZE=1 opens the Custom size dialog with the editor.
     @State private var showCustomSize = ProcessInfo.processInfo.environment["TAKESHOT_TEST_CUSTOM_SIZE"] == "1"
     @State private var presetNames: [String] = PresetStore.names()
+    @AppStorage(PanelSize.inspectorKey) private var inspectorWanted = PanelSize.inspectorDefault
+    @AppStorage(PanelSize.timelineKey) private var timelineWanted = 1.0
+    @State private var contentSize = CGSize(width: 10_000, height: 10_000)
+
+    private var inspectorWidth: Double { PanelSize.inspector(inspectorWanted, window: contentSize.width) }
+    private var timelineScale: Double {
+        PanelSize.scale(timelineWanted, window: contentSize.height,
+                        natural: EditorTimeline.height(model.project, scale: 1), rows: EditorTimeline.scalingHeight(model.project))
+    }
 
     var body: some View {
-        // A fixed-width inspector beside the editor. With a resizable
-        // HSplitView, redraws of the left side (e.g. dragging on the timeline)
+        // An inspector with an exact width beside the editor, resized with
+        // `PanelResizer`. With an HSplitView, redraws of the left side (e.g. dragging on the timeline)
         // re-proposed the inspector a width that didn't match its actual pane,
         // and its form stayed laid out wider than what was visible.
         HStack(spacing: 0) {
@@ -106,8 +118,17 @@ private struct EditorContentView: View {
                     transport
                         .padding(.horizontal, 14)
                         .padding(.bottom, 6)
-                    EditorTimeline(model: model)
-                        .frame(height: 254 + EditorTimeline.extraRowsHeight(model.project))
+                    EditorTimeline(model: model, scale: timelineScale)
+                        .frame(height: EditorTimeline.height(model.project, scale: timelineScale))
+                        .overlay(alignment: .top) {
+                            let height = Double(EditorTimeline.height(model.project, scale: timelineScale))
+                            PanelResizer(edge: .top, label: "Timeline height", size: height, onResize: { wanted in
+                                let rows = EditorTimeline.scalingHeight(model.project), natural = EditorTimeline.height(model.project, scale: 1)
+                                timelineWanted = PanelSize.scale(1 + (wanted - Double(natural)) / Double(rows), window: contentSize.height, natural: natural, rows: rows)
+                            }, onReset: { timelineWanted = 1 })
+                            .frame(height: 8)
+                            .offset(y: -4)
+                        }
                 }
                 .frame(minWidth: 620, maxWidth: .infinity)
                 .background(Theme.canvas)
@@ -115,15 +136,32 @@ private struct EditorContentView: View {
                 Divider()
 
                 InspectorPanel(model: model, tab: $inspectorTab)
-                    .frame(width: 400)
+                    .environment(\.inspectorWidth, inspectorWidth)
+                    .frame(width: inspectorWidth)
+                    .overlay(alignment: .leading) {
+                        PanelResizer(edge: .leading, label: "Settings panel width", size: inspectorWidth, onResize: {
+                            inspectorWanted = PanelSize.inspector($0, window: contentSize.width)
+                        }, onReset: { inspectorWanted = PanelSize.inspectorDefault })
+                        .frame(width: 8)
+                        .offset(x: -4.5)
+                    }
         }
-        .frame(minWidth: 1080, minHeight: 700)
+        // Exactly the window's size, also while the panels are still too big for it: measured here.
+        .frame(minWidth: 1080, maxWidth: .infinity, minHeight: 700, maxHeight: .infinity, alignment: .topLeading)
+        .background(GeometryReader { geo in
+            Color.clear
+                .onAppear { contentSize = geo.size }
+                .onChange(of: geo.size) { contentSize = $0 }
+        })
         .navigationTitle(model.project.name)
         .background(HiddenWindowTitle())
         .toolbar { editorToolbar }
         .flatTitleBar()
         .sheet(isPresented: $showExport) {
             ExportSheet(model: model, job: exportJob, isPresented: $showExport)
+        }
+        .sheet(isPresented: $model.showPrivateDetails) {
+            PrivateDetailsSheet(model: model, isPresented: $model.showPrivateDetails)
         }
         .sheet(isPresented: $showCustomSize) {
             CustomSizeSheet(model: model, isPresented: $showCustomSize)
@@ -193,6 +231,8 @@ private struct EditorContentView: View {
                 }
             }
             model.runLiveRefreshSelfTest()
+            // Dev hook: TAKESHOT_TEST_PRIVATE_SHEET=1 opens the private details sheet with the editor.
+            if ProcessInfo.processInfo.environment["TAKESHOT_TEST_PRIVATE_SHEET"] == "1" { model.showPrivateDetails = true }
             model.runMultiSelectSelfTest()
             if let raw = ProcessInfo.processInfo.environment["TAKESHOT_EDITOR_TAB"], let t = InspectorTab(rawValue: raw) { inspectorTab = t }
             // TAKESHOT_TEST_ADD_ANNOTATIONS=<seconds>: adds a text and an arrow there (the last one stays selected).
@@ -227,15 +267,7 @@ private struct EditorContentView: View {
                         window.setContentSize(NSSize(width: size[0], height: size[1]))
                         try? await Task.sleep(nanoseconds: 800_000_000)
                     }
-                    // The window may stay in the background, where views ignore the first click: accept it here.
-                    let yes: @convention(block) (AnyObject, NSEvent?) -> Bool = { _, _ in true }
-                    if let m = class_getInstanceMethod(NSView.self, #selector(NSView.acceptsFirstMouse(for:))) {
-                        var views: [NSView] = [window.contentView?.superview ?? window.contentView].compactMap { $0 }
-                        while let v = views.popLast() {
-                            class_replaceMethod(type(of: v), #selector(NSView.acceptsFirstMouse(for:)), imp_implementationWithBlock(yes), method_getTypeEncoding(m))
-                            views += v.subviews
-                        }
-                    }
+                    EditorTestSteps.acceptFirstClicks(in: window)
                     for (index, step) in spec.split(separator: ";").enumerated() {
                         if await EditorTestSteps.run(String(step), window: window, model: model) {
                             await EditorTestSteps.report(index, step: String(step), model: model)
@@ -457,6 +489,8 @@ private struct EditorContentView: View {
             .toolbarButton()
             .tip("Style presets")
             .onAppear { presetNames = PresetStore.names() }
+
+            AIToolbarButton()
 
             Button {
                 model.pause()

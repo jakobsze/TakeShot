@@ -301,6 +301,8 @@ struct StyleConfig: Codable, Equatable {
     var cameraResizesWithZoom = true
     var cameraAspect: CameraAspect = .square
     var cameraRemoveBackground = false
+    /// How far out of focus the room behind you is (0 = as recorded). Not used while the background is removed.
+    var cameraBackgroundBlur: Double = 0
     /// Keep the detected face centred in the camera shape.
     var cameraAutoFrame = true
     /// Extra zoom into the camera image (1 = fill the shape).
@@ -316,6 +318,23 @@ struct StyleConfig: Codable, Equatable {
     var shortcutsSize: Double = 1
     var showCaptions = true
     var captionsSize: Double = 1
+    /// Font family for captions (empty: the system font).
+    var captionFontName: String = ""
+    var captionWeight: CaptionWeight = .semibold
+    var captionColorHex = "FFFFFF"
+    /// Colour of the box behind captions, and of the outline.
+    var captionBackgroundHex = "000000"
+    var captionBackgroundOpacity: Double = 0.66
+    var captionOutline: Double = 0
+    var captionUppercase = false
+    var captionVertical: CaptionVertical = .bottom
+    var captionHorizontal: CaptionHorizontal = .center
+    /// Distance from the top or bottom edge, as a fraction of the canvas height.
+    var captionOffset: Double = 0.065
+    var captionHighlight: CaptionHighlight = .none
+    var captionHighlightHex = "FF4F00"
+    var captionAmount: CaptionAmount = .whole
+    var captionAnimation: CaptionAnimation = .fade
 
     // MARK: Brand
     /// Logo shown in a corner for the whole video.
@@ -357,6 +376,13 @@ struct StyleConfig: Codable, Equatable {
     var backgroundMusicPath: String?
     var backgroundMusicVolume: Double = 0.08
     var muteBackgroundMusic = false
+    /// Lower the music while someone speaks. Turned on when music is added to a recording with a microphone.
+    var duckMusic = false
+    /// How much lower the music is under speech, in dB.
+    var duckMusicBy: Double = 12
+
+    /// Whether the camera frames need a person mask.
+    var separatesPerson: Bool { cameraRemoveBackground || cameraBackgroundBlur > 0.001 }
 
     var cropRect: CGRect {
         get { CGRect(x: cropX, y: cropY, width: cropW, height: cropH) }

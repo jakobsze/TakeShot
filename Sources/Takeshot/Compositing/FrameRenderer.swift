@@ -10,6 +10,8 @@ final class RenderState: @unchecked Sendable {
     let project: Project
     let folder: URL
     let clipMap: ClipMap
+    /// The captions without the words that were cut out.
+    let captions: [CaptionSegment]
     let cursor: CursorTrack
     let viewport: ViewportTrack
     let keys: KeystrokeTrack
@@ -24,7 +26,9 @@ final class RenderState: @unchecked Sendable {
     init(project: Project, folder: URL, events: [InputEvent], cursorLog: CursorShapeLog?, cursorImages: [Int: CursorImage], defaultArrow: CursorImage, recordingSize: CGSize) {
         self.project = project
         self.folder = folder
-        self.clipMap = project.clipMap
+        let map = project.clipMap
+        self.clipMap = map
+        self.captions = project.captions.compactMap { CaptionRenderer.shown($0, map: map) }
         let cursor = CursorTrack(events: events, shapes: cursorLog, project: project)
         self.cursor = cursor
         self.viewport = ViewportTrack(project: project, cursor: cursor.isEmpty ? nil : cursor)
@@ -282,6 +286,7 @@ final class FrameRenderer: @unchecked Sendable {
 
         // Keystrokes
         var bottomOffset: CGFloat = 0.065 * H
+        var keysOnScreen = false
         if style.showShortcuts, let label = state.keys.label(at: t, includeTyping: style.shortcutsSingleLetters) {
             let fontSize = 30 * normal.unit * CGFloat(style.shortcutsSize)
             if let pill = cachedText(label.text, fontSize: fontSize, maxWidth: canvas.width * 0.8, bg: CGColor(gray: 0.08, alpha: 0.78)) {
@@ -289,18 +294,14 @@ final class FrameRenderer: @unchecked Sendable {
                 let x = canvas.width / 2 - img.extent.width / 2
                 output = applyAlpha(img.transformed(by: CGAffineTransform(translationX: x, y: bottomOffset)), label.opacity).composited(over: output)
                 bottomOffset += img.extent.height + 12 * normal.unit
+                keysOnScreen = true
             }
         }
 
         // Captions
-        if style.showCaptions, let caption = state.project.captions.first(where: { t >= $0.start && t <= $0.end }) {
-            let fontSize = 34 * normal.unit * CGFloat(style.captionsSize)
-            if let pill = cachedText(caption.text, fontSize: fontSize, maxWidth: canvas.width * 0.82, bg: CGColor(gray: 0, alpha: 0.66)) {
-                let img = CIImage(cgImage: pill)
-                let fade = min(1, (t - caption.start) / 0.12, (caption.end - t) / 0.12)
-                let x = canvas.width / 2 - img.extent.width / 2
-                output = applyAlpha(img.transformed(by: CGAffineTransform(translationX: x, y: bottomOffset)), max(0, fade)).composited(over: output)
-            }
+        if style.showCaptions, let caption = state.captions.first(where: { t >= $0.start && t <= $0.end }) {
+            output = CaptionRenderer.shared.draw(over: output, caption: caption, style: style, t: t, unit: normal.unit, canvas: canvas,
+                                                 bottomInset: keysOnScreen ? bottomOffset : 0)
         }
 
         // Brand: logo in a corner, then the intro/outro title cards over everything.
@@ -561,6 +562,14 @@ final class FrameRenderer: @unchecked Sendable {
         }
         img = img.transformed(by: CGAffineTransform(translationX: content.minX, y: content.minY)).cropped(to: content)
 
+        // Solid covers go under the motion blur: it would smear what they hide past their edges.
+        for mask in state.project.masks where mask.kind == .solid && t >= mask.start && t <= mask.end {
+            let r = flip(rectIn(contentRect: contentRect, recordingRect: mask.rect, crop: crop, viewport: viewport)).intersection(content)
+            guard !r.isNull, r.width > 0, r.height > 0 else { continue }
+            // Whole pixels, outwards, so no edge pixel mixes with the picture below.
+            img = CIImage(color: CIColor.fromHex(mask.colorHex ?? "000000")).cropped(to: r.integral.intersection(content)).composited(over: img)
+        }
+
         // Motion blur from camera movement.
         let (dScale, dFocal) = state.viewport.derivative(at: t)
         // A half-frame "shutter" at 60fps keeps the blur subtle, like a
@@ -587,6 +596,7 @@ final class FrameRenderer: @unchecked Sendable {
             let maskRect = flip(r).intersection(content)
             guard !maskRect.isNull, maskRect.width > 1, maskRect.height > 1 else { continue }
             switch mask.kind {
+            case .solid: break // drawn above
             case .blur:
                 let sigma = (6 + 34 * mask.intensity) * Double(geo.unit) * scale
                 let blurred = img.clampedToExtent().applyingGaussianBlur(sigma: sigma).cropped(to: maskRect)
@@ -688,10 +698,11 @@ final class FrameRenderer: @unchecked Sendable {
         let solid = CIImage(color: color).cropped(to: rect)
         let r = max(0, min(radius, min(rect.width, rect.height) / 2))
         guard r >= 0.5, let mask = ContinuousCorners.mask(rect: rect, radius: r) else { return solid }
-        return solid.applyingFilter("CIBlendWithMask", parameters: [
+        // Whole pixels here: the mask has the part-pixel edges.
+        return CIImage(color: color).cropped(to: rect.integral).applyingFilter("CIBlendWithMask", parameters: [
             kCIInputBackgroundImageKey: CIImage.empty(),
             kCIInputMaskImageKey: mask,
-        ]).cropped(to: rect)
+        ])
     }
 
     private func applyAlpha(_ image: CIImage, _ alpha: Double) -> CIImage {
@@ -815,7 +826,10 @@ final class FrameRenderer: @unchecked Sendable {
         func flip(_ r: CGRect) -> CGRect { CGRect(x: r.minX, y: H - r.maxY, width: r.width, height: r.height) }
 
         var cam = camera
-        if let mask {
+        let removed = mask != nil && style.cameraRemoveBackground
+        if !style.cameraRemoveBackground, style.cameraBackgroundBlur > 0.001 {
+            cam = blurredSurroundings(cam, person: mask, strength: style.cameraBackgroundBlur)
+        } else if let mask {
             let scaled = mask.transformed(by: CGAffineTransform(scaleX: cam.extent.width / mask.extent.width, y: cam.extent.height / mask.extent.height))
                 .transformed(by: CGAffineTransform(translationX: cam.extent.minX, y: cam.extent.minY))
             cam = cam.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: CIImage.empty(), kCIInputMaskImageKey: scaled])
@@ -884,10 +898,11 @@ final class FrameRenderer: @unchecked Sendable {
         var placed = cam.transformed(by: CGAffineTransform(translationX: -cam.extent.minX, y: -cam.extent.minY)
             .concatenating(CGAffineTransform(scaleX: fill, y: fill))
             .concatenating(CGAffineTransform(translationX: originX, y: originY)))
-            .cropped(to: target)
+            .clampedToExtent()
+            // Whole pixels: the mask below has the part-pixel edges.
+            .cropped(to: target.integral)
 
         var result = CIImage.empty()
-        let removed = mask != nil
         // The shape (roundness) applies in both modes; with the background
         // removed it trims the cut-out instead of framing a bubble.
         placed = placed.applyingFilter("CIBlendWithMask", parameters: [
@@ -917,6 +932,23 @@ final class FrameRenderer: @unchecked Sendable {
         }
         result = placed.composited(over: result)
         return applyAlpha(result, alpha)
+    }
+
+    /// The camera picture with everything but the person out of focus. Without a person mask the
+    /// whole picture is blurred, so the room never shows by accident.
+    private func blurredSurroundings(_ camera: CIImage, person: CIImage?, strength: Double) -> CIImage {
+        let extent = camera.extent
+        let sigma = strength * 0.06 * Double(min(extent.width, extent.height))
+        let blurred = camera.clampedToExtent().applyingGaussianBlur(sigma: sigma).cropped(to: extent)
+        guard let person else { return blurred }
+        let mask = person.transformed(by: CGAffineTransform(scaleX: extent.width / person.extent.width, y: extent.height / person.extent.height))
+            .transformed(by: CGAffineTransform(translationX: extent.minX, y: extent.minY))
+        // Blur the room on its own as well: otherwise the person's colours glow around their outline.
+        let room = CIImage.empty().applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: camera, kCIInputMaskImageKey: mask])
+            .cropped(to: extent).applyingGaussianBlur(sigma: sigma).cropped(to: extent)
+        return camera.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputBackgroundImageKey: room.composited(over: blurred), kCIInputMaskImageKey: mask,
+        ]).cropped(to: extent)
     }
 
     // MARK: - Background

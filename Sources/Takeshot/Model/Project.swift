@@ -43,23 +43,27 @@ struct ZoomRange: Codable, Identifiable, Equatable {
 
     var target: CGPoint { CGPoint(x: targetX, y: targetY) }
 
+    /// "2.0x", or "1.04x" when one decimal would hide a small zoom.
+    var scaleLabel: String { String(format: abs(scale * 10 - (scale * 10).rounded()) < 0.05 ? "%.1fx" : "%.2fx", scale) }
+
     /// How far (seconds) a zoom may reach before the video starts or after it ends. The camera
     /// animates in that hidden time, so the video can open already zoomed in, or end zoomed in.
     static let maxOverhang: Double = 5
 }
 
 enum MaskKind: String, Codable, CaseIterable {
-    case blur, pixelate, highlight
+    case blur, pixelate, solid, highlight
     var label: String {
         switch self {
         case .blur: return "Blur"
         case .pixelate: return "Pixelate"
+        case .solid: return "Solid"
         case .highlight: return "Spotlight"
         }
     }
 }
 
-/// A rectangular blur/pixelate/spotlight region over the recording. Rect is
+/// A rectangular blur/pixelate/solid/spotlight region over the recording. Rect is
 /// normalized (0...1, top-left origin) in recording space.
 struct MaskRange: Codable, Identifiable, Equatable {
     var id = UUID()
@@ -72,6 +76,8 @@ struct MaskRange: Codable, Identifiable, Equatable {
     var h: Double = 0.3
     /// 0...1
     var intensity: Double = 0.7
+    /// Solid covers only (nil: black). Optional, so projects from before it still open.
+    var colorHex: String?
 
     var rect: CGRect {
         get { CGRect(x: x, y: y, width: w, height: h) }

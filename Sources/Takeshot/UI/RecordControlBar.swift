@@ -16,11 +16,17 @@ enum SourceMode: String, CaseIterable {
     case display = "Display"
     case window = "Window"
     case area = "Area"
+    /// An iPhone or iPad connected by cable.
+    case phone = "iPhone"
 }
 
 @MainActor
 final class RecorderViewModel: ObservableObject {
-    @Published var sourceMode: SourceMode = .display
+    @Published var sourceMode: SourceMode = .display {
+        didSet { if !restoringDevices { waitingForPhone = false } }
+    }
+    @Published var phones: [PhoneDevice] = []
+    @Published var selectedPhoneID: String?
     @Published var displays: [SCDisplay] = []
     @Published var windows: [SCWindow] = []
     @Published var selectedDisplayID: CGDirectDisplayID?
@@ -102,7 +108,15 @@ final class RecorderViewModel: ObservableObject {
     func loadDevices() {
         cameras = WebcamCaptureEngine.availableCameras()
         microphones = WebcamCaptureEngine.availableMicrophones()
+        loadPhones()
         applySavedDevices()
+    }
+
+    private func loadPhones() {
+        phones = PhoneDevices.available()
+        if !phones.contains(where: { $0.id == selectedPhoneID }) {
+            selectedPhoneID = (phones.first { $0.id == defaults.string(forKey: "lastPhoneID") } ?? phones.first)?.id
+        }
     }
 
     // MARK: - Remembered setup
@@ -117,6 +131,8 @@ final class RecorderViewModel: ObservableObject {
     private var restoringDevices = false
     private var waitingForCamera = false
     private var waitingForMicrophone = false
+    /// The last recording was of an iPhone: pick it again once it's connected.
+    private var waitingForPhone = false
     private var savedDisplayID: CGDirectDisplayID?
     private var savedArea: SavedArea?
     private var deviceObservers: [NSObjectProtocol] = []
@@ -127,7 +143,9 @@ final class RecorderViewModel: ObservableObject {
     func restoreLastSetup() {
         guard !setupRestored, ProcessInfo.processInfo.environment["TAKESHOT_AUTO_RECORD_TEST"] == nil else { return }
         setupRestored = true
-        if let raw = defaults.string(forKey: "lastSourceMode"), let mode = SourceMode(rawValue: raw) { sourceMode = mode }
+        if let raw = defaults.string(forKey: "lastSourceMode"), let mode = SourceMode(rawValue: raw) {
+            if mode == .phone { waitingForPhone = true } else { sourceMode = mode }
+        }
         systemAudioEnabled = defaults.bool(forKey: "lastSystemAudio")
         if defaults.object(forKey: "lastDisplayID") != nil {
             savedDisplayID = CGDirectDisplayID(defaults.integer(forKey: "lastDisplayID"))
@@ -153,6 +171,7 @@ final class RecorderViewModel: ObservableObject {
         guard !isRecording, !isBusy else { return }
         cameras = WebcamCaptureEngine.availableCameras()
         microphones = WebcamCaptureEngine.availableMicrophones()
+        loadPhones()
         restoringDevices = true
         if let id = selectedCameraID, !cameras.contains(where: { $0.uniqueID == id }) {
             selectedCameraID = nil
@@ -170,6 +189,11 @@ final class RecorderViewModel: ObservableObject {
     func applySavedDevices() {
         restoringDevices = true
         defer { restoringDevices = false }
+        if waitingForPhone, let phone = phones.first(where: { $0.id == defaults.string(forKey: "lastPhoneID") }) {
+            selectedPhoneID = phone.id
+            sourceMode = .phone
+            waitingForPhone = false
+        }
         func match(_ list: [AVCaptureDevice], id: String, name: String?) -> AVCaptureDevice? {
             list.first { $0.uniqueID == id } ?? name.flatMap { n in list.first { $0.localizedName == n } }
         }
@@ -198,6 +222,7 @@ final class RecorderViewModel: ObservableObject {
         defaults.set(sourceMode.rawValue, forKey: "lastSourceMode")
         defaults.set(systemAudioEnabled, forKey: "lastSystemAudio")
         if sourceMode == .display, let displayID { defaults.set(Int(displayID), forKey: "lastDisplayID") }
+        if sourceMode == .phone { defaults.set(selectedPhoneID, forKey: "lastPhoneID") }
         if sourceMode == .area, let display = selectedAreaDisplay, let r = selectedAreaRect {
             defaults.set([Double(display.displayID), r.minX, r.minY, r.width, r.height], forKey: "lastArea")
         }
@@ -243,11 +268,77 @@ final class RecorderViewModel: ObservableObject {
         }
     }
 
+    /// Menu-bar "Record iPhone" quick action.
+    func recordPhoneFromMenu() {
+        guard !isRecording, !isBusy else { return }
+        loadPhones()
+        sourceMode = .phone
+        if canStartRecording {
+            toggleRecording()
+        } else {
+            Self.showProblem("No iPhone or iPad is connected", PhoneCaptureEngine.connectHelp)
+        }
+    }
+
+    private static func showProblem(_ title: String, _ text: String) {
+        // The self-test runs unattended.
+        if ProcessInfo.processInfo.environment["TAKESHOT_AUTO_RECORD_TEST"] == "1" { NSLog("AUTOTEST: message \"\(title)\" \"\(text)\""); return }
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
+    /// macOS counts a connected iPhone's screen as a camera, and its sound as a microphone.
+    /// Asks the first time; returns false, and says where to change it, when it isn't allowed.
+    private func phoneAllowed() async -> Bool {
+        if FakePhone.isOn { return true }
+        if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined { _ = await AVCaptureDevice.requestAccess(for: .video) }
+        if systemAudioEnabled, AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined { _ = await AVCaptureDevice.requestAccess(for: .audio) }
+        if !Permission.camera.isGranted {
+            Self.showProblem("Takeshot isn't allowed to use the camera", "macOS treats a connected iPhone as a camera. Allow Takeshot in System Settings → Privacy & Security → Camera, then try again.")
+            Permission.camera.request()
+            return false
+        }
+        if systemAudioEnabled, !Permission.microphone.isGranted {
+            Self.showProblem("Takeshot isn't allowed to use the microphone", "macOS treats the iPhone's sound as a microphone. Allow Takeshot in System Settings → Privacy & Security → Microphone, or choose “Don't record iPhone sound”.")
+            Permission.microphone.request()
+            return false
+        }
+        return true
+    }
+
+    /// The cable came out. What was recorded until then is saved.
+    private func phoneLost() {
+        if isRecording, !isBusy {
+            phoneLostDuringTake = true
+            stopRecording()
+        } else if isCountingDown {
+            phoneLostDuringTake = true
+            countdownCancelled = true
+        } else if isBusy {
+            // Just starting: `begin` looks at this when it's done.
+            phoneLostDuringTake = true
+        }
+    }
+    private var phoneLostDuringTake = false
+
+    private func reportLostPhone(saved: Bool) {
+        guard phoneLostDuringTake else { return }
+        phoneLostDuringTake = false
+        // After the editor has opened, so the message isn't behind it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (saved ? 1 : 0)) {
+            Self.showProblem("The iPhone was disconnected", saved ? "Everything up to that moment is saved." : "Nothing was recorded. Check the cable and try again.")
+        }
+    }
+
     var canStartRecording: Bool {
         switch sourceMode {
         case .display: return selectedDisplayID != nil
         case .window: return !windows.isEmpty && selectedWindowID != nil
         case .area: return selectedAreaDisplay != nil && selectedAreaRect != nil
+        case .phone: return phones.contains { $0.id == selectedPhoneID }
         }
     }
 
@@ -301,13 +392,19 @@ final class RecorderViewModel: ObservableObject {
                 return nil
             }
             source = .area(display: display, rect: rect)
+        case .phone:
+            guard let phone = phones.first(where: { $0.id == selectedPhoneID }) else {
+                statusMessage = "No iPhone connected"
+                return nil
+            }
+            source = .phone(phone)
         }
 
         let recordingDisplayID: CGDirectDisplayID?
         switch source {
         case .display(let display): recordingDisplayID = display.displayID
         case .area(let display, _): recordingDisplayID = display.displayID
-        case .window: recordingDisplayID = nil
+        case .window, .phone: recordingDisplayID = nil
         }
 
         let settings = AppSettings.shared
@@ -333,7 +430,9 @@ final class RecorderViewModel: ObservableObject {
 
     private func startRecording() {
         guard !isCountingDown, let (config, displayID) = makeConfiguration() else { return }
-        if countdownOverride == nil, !Self.permissionsCheckedThisLaunch,
+        // The checks below are about the Mac's screen, pointer and keys.
+        let isPhone = sourceMode == .phone
+        if countdownOverride == nil, !isPhone, !Self.permissionsCheckedThisLaunch,
            !Permission.missingBeforeRecording(recordKeystrokes: config.recordKeystrokes).isEmpty {
             Self.permissionsCheckedThisLaunch = true
             PermissionsWindow.show(mode: .beforeRecording) { [weak self] in self?.startRecording() }
@@ -342,15 +441,51 @@ final class RecorderViewModel: ObservableObject {
         begin(config: config, displayID: displayID, countdown: countdownOverride ?? AppSettings.shared.countdownSeconds)
     }
 
-    private func begin(config: RecordingConfiguration, displayID: CGDirectDisplayID?, countdown: Int) {
+    /// What can be recorded right now.
+    func freshSources() async throws -> (displays: [SCDisplay], windows: [SCWindow]) {
+        (try await discoveryEngine.availableDisplays(), try await discoveryEngine.availableWindows())
+    }
+
+    /// Records for an AI app (`AIRecording`): always with a countdown, and without changing the user's own setup.
+    func startForAI(source: CaptureSource, camera: String?, microphone: String?, systemAudio: Bool) {
+        guard !isRecording, !isBusy else { return }
         let settings = AppSettings.shared
-        saveSetup(displayID: displayID)
+        let config = RecordingConfiguration(source: source, cameraDeviceID: camera, microphoneDeviceID: microphone, systemAudioEnabled: systemAudio,
+                                            fps: settings.recordingFps, hideDesktopIcons: settings.hideDesktopIcons,
+                                            recordKeystrokes: settings.recordKeystrokes, highQuality: settings.highQualityCapture)
+        var displayID: CGDirectDisplayID?
+        if case .display(let display) = source { displayID = display.displayID }
+        begin(config: config, displayID: displayID, countdown: max(3, settings.countdownSeconds), remember: false)
+    }
+
+    private func begin(config: RecordingConfiguration, displayID: CGDirectDisplayID?, countdown: Int, remember: Bool = true) {
+        let settings = AppSettings.shared
+        AIRecording.takeEnded()
+        if remember { saveSetup(displayID: displayID) }
         lastConfig = config
         lastDisplayID = displayID
         session = RecordingSession()
         isBusy = true
         countdownCancelled = false
+        phoneLostDuringTake = false
         Task {
+            if case .phone = config.source {
+                guard await phoneAllowed() else {
+                    isBusy = false
+                    AppDelegate.shared.exitRecordingMode()
+                    return
+                }
+                do {
+                    try await session.prepare(config: config) { [weak self] in self?.phoneLost() }
+                } catch {
+                    await session.cancel()
+                    isBusy = false
+                    AppDelegate.shared.exitRecordingMode()
+                    statusMessage = "Failed to start: \(error.localizedDescription)"
+                    Self.showProblem(error.localizedDescription, (error as? LocalizedError)?.recoverySuggestion ?? "")
+                    return
+                }
+            }
             AppDelegate.shared.hideMainWindow()
             isCountingDown = true
             let proceed = await CountdownOverlay.run(seconds: countdown, displayID: displayID, playSounds: settings.playRecordingSounds) { [weak self] in
@@ -358,8 +493,11 @@ final class RecorderViewModel: ObservableObject {
             }
             isCountingDown = false
             guard proceed else {
+                if case .phone = config.source { await session.cancel() }
                 isBusy = false
                 AppDelegate.shared.exitRecordingMode()
+                loadPhones()
+                reportLostPhone(saved: false)
                 return
             }
             do {
@@ -376,6 +514,8 @@ final class RecorderViewModel: ObservableObject {
                     NonRecordedDisplayOverlay.show(display: display, area: rect)
                 case .window(let window):
                     NonRecordedDisplayOverlay.show(window: window)
+                case .phone:
+                    break // Nothing on the Mac is recorded.
                 }
                 if settings.showRecordingWidget {
                     RecordingWidget.show(recorder: self, displayID: displayID)
@@ -395,10 +535,15 @@ final class RecorderViewModel: ObservableObject {
                     self?.toggleRecording()
                 }
             } catch {
+                if case .phone = config.source {
+                    await session.cancel()
+                    Self.showProblem(error.localizedDescription, (error as? LocalizedError)?.recoverySuggestion ?? "")
+                }
                 statusMessage = "Failed to start: \(error.localizedDescription)"
                 AppDelegate.shared.exitRecordingMode()
             }
             isBusy = false
+            if isRecording, phoneLostDuringTake { stopRecording() }
         }
     }
 
@@ -478,7 +623,10 @@ final class RecorderViewModel: ObservableObject {
                 case .revealInFinder: NSWorkspace.shared.activateFileViewerSelecting([folder])
                 case .nothing: break
                 }
+                devicesChanged()
+                reportLostPhone(saved: true)
             } catch {
+                phoneLostDuringTake = false
                 statusMessage = "Failed to stop cleanly: \(error.localizedDescription)"
                 isRecording = false
                 AppDelegate.shared.exitRecordingMode()
@@ -522,6 +670,8 @@ enum ProjectPaths {
             return "Screen \(stamp)"
         case .area:
             return "Area \(stamp)"
+        case .phone(let phone):
+            return "\(phone.name) \(stamp)"
         }
     }
 }
@@ -536,6 +686,7 @@ struct RecordControlBar: View {
             .fixedSize()
             .modifier(SettingsOpenerInstaller())
             .onAppear {
+                AIRecording.recorder = recorder
                 recorder.restoreLastSetup()
                 recorder.loadDisplays()
                 recorder.loadWindows()
@@ -545,9 +696,11 @@ struct RecordControlBar: View {
                     recordDisplay: { recorder.recordDisplayFromMenu() },
                     recordWindow: { recorder.recordWindowFromMenu() },
                     recordArea: { recorder.pickArea(startImmediately: true) },
+                    recordPhone: { recorder.recordPhoneFromMenu() },
                     showPreviousRecordings: { openWindow(id: "projects"); NSApp.activate(ignoringOtherApps: true) },
                     showSettings: { openAppSettings() }
                 ))
+                VideoOpener.shared.openProject = { openWindow(value: $0) }
                 GlobalHotKeys.register { action in
                     switch action {
                     case .toggleRecording:
@@ -564,6 +717,7 @@ struct RecordControlBar: View {
                         switch params["source"] {
                         case "window": recorder.recordWindowFromMenu()
                         case "area": recorder.pickArea(startImmediately: true)
+                        case "iphone": recorder.recordPhoneFromMenu()
                         case "display": recorder.recordDisplayFromMenu()
                         default: if recorder.canStartRecording { recorder.toggleRecording() } else { recorder.recordDisplayFromMenu() }
                         }
@@ -656,6 +810,19 @@ struct RecordControlBar: View {
             let a = (env["TAKESHOT_TEST_AREA"] ?? "").split(separator: ",").compactMap { Double($0) }
             recorder.selectedAreaRect = a.count == 4 ? CGRect(x: a[0], y: a[1], width: a[2], height: a[3])
                                                      : CGRect(x: 200, y: 150, width: 960, height: 600)
+        case "phone":
+            // Only the pretend iPhone (TAKESHOT_TEST_PHONE=1), never a real one that happens to be connected.
+            recorder.selectedPhoneID = FakePhone.device.id
+            recorder.sourceMode = .phone
+        case "realphone":
+            // Its screen is private: only with its owner's OK.
+            for _ in 0..<40 where recorder.phones.isEmpty {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                recorder.loadDevices()
+            }
+            guard let phone = recorder.phones.first else { NSLog("AUTOTEST: no phone found"); NSApp.terminate(nil); return }
+            recorder.selectedPhoneID = phone.id
+            recorder.sourceMode = .phone
         default:
             recorder.sourceMode = .display
             recorder.selectedDisplayID = display?.displayID
@@ -689,9 +856,10 @@ struct RecordControlBar: View {
         try? await Task.sleep(nanoseconds: 1_200_000_000)
         NSLog("AUTOTEST: resuming")
         recorder.togglePause()
-        try? await Task.sleep(nanoseconds: 2_500_000_000)
+        // TAKESHOT_TEST_TAIL=<seconds> records longer after the pause.
+        try? await Task.sleep(nanoseconds: UInt64((env["TAKESHOT_TEST_TAIL"].flatMap(Double.init) ?? 2.5) * 1e9))
         NSLog("AUTOTEST: stopping recording")
-        recorder.toggleRecording()
+        if recorder.isRecording { recorder.toggleRecording() }
         if env["TAKESHOT_TEST_QUIT"] == "1" {
             for _ in 0..<40 where recorder.isRecording || recorder.isBusy {
                 try? await Task.sleep(nanoseconds: 250_000_000)
@@ -739,6 +907,7 @@ struct RecordControlBar: View {
                 sourceMenuButton(mode: .display, systemImage: "display")
                 sourceMenuButton(mode: .window, systemImage: "macwindow")
                 areaButton
+                phoneMenu
 
                 barDivider
 
@@ -762,13 +931,14 @@ struct RecordControlBar: View {
                     if !recorder.microphones.isEmpty { Divider() }
                     Button("Don't record microphone") { recorder.selectedMicrophoneID = nil }
                 }
+                let sound = recorder.sourceMode == .phone ? "iPhone sound" : "system audio"
                 deviceMenu(
                     systemImage: recorder.systemAudioEnabled ? "speaker.wave.2" : "speaker.slash",
-                    label: recorder.systemAudioEnabled ? "System audio" : "No system audio"
+                    label: recorder.systemAudioEnabled ? (recorder.sourceMode == .phone ? sound : "System audio") : "No \(sound)"
                 ) {
-                    Button("Record system audio") { recorder.systemAudioEnabled = true }
+                    Button("Record \(sound)") { recorder.systemAudioEnabled = true }
                     Divider()
-                    Button("Don't record system audio") { recorder.systemAudioEnabled = false }
+                    Button("Don't record \(sound)") { recorder.systemAudioEnabled = false }
                 }
 
                 barDivider
@@ -845,7 +1015,7 @@ struct RecordControlBar: View {
             .buttonStyle(.plain)
             .accessibilityLabel(recorder.isRecording ? "Stop recording" : "Start recording")
             .disabled(recorder.isBusy || (!recorder.isRecording && !recorder.canStartRecording))
-            .tip(recorder.isBusy ? "Please wait…" : (recorder.isRecording ? "Stop Recording" : "Start Recording"))
+            .tip(recorder.isBusy ? "Please wait…" : (recorder.isRecording ? "Stop Recording" : recorder.sourceMode == .phone && !recorder.canStartRecording ? "Connect your iPhone by cable first" : "Start Recording"))
         }
         .padding(.horizontal, vertical ? 8 : 12)
         .padding(.vertical, vertical ? 12 : 8)
@@ -913,7 +1083,7 @@ struct RecordControlBar: View {
                 if let window = recorder.windows.first(where: { $0.windowID == recorder.selectedWindowID }) {
                     return windowLabel(window)
                 }
-            case .area:
+            case .area, .phone:
                 break
             }
             return mode.rawValue
@@ -977,6 +1147,38 @@ struct RecordControlBar: View {
         .buttonStyle(.plain)
         .sourceHighlight(isSelected)
         .tip(isSelected ? "Selected area — click to change it" : "Select an area to record, or type its exact size")
+    }
+
+    private var phoneMenu: some View {
+        let isSelected = recorder.sourceMode == .phone
+        let name = isSelected ? recorder.phones.first { $0.id == recorder.selectedPhoneID }?.name : nil
+        return Menu {
+            if recorder.phones.isEmpty {
+                Text("No iPhone or iPad connected")
+                Divider()
+                Text("1. Connect it to this Mac with a cable")
+                Text("2. Unlock it and tap Trust if it asks")
+                Text("3. It appears here after a few seconds")
+            }
+            ForEach(recorder.phones) { phone in
+                Button {
+                    recorder.selectedPhoneID = phone.id
+                    recorder.sourceMode = .phone
+                } label: {
+                    if isSelected, phone.id == recorder.selectedPhoneID {
+                        Label(phone.name, symbol: "checkmark")
+                    } else {
+                        Text(phone.name)
+                    }
+                }
+            }
+        } label: {
+            sourceLabel(name ?? SourceMode.phone.rawValue, symbol: "iphone", selected: isSelected)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .sourceHighlight(isSelected)
     }
 
     @ViewBuilder

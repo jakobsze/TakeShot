@@ -89,6 +89,11 @@ final class StudioCompositor: NSObject, AVVideoCompositing {
     /// starts a moment after the screen, or drops a frame) so the bubble
     /// doesn't flicker.
     private var lastCamera: (image: CIImage, mask: CIImage?)?
+    /// The camera frame `segmentedMask` was made from. A 60 fps video shows each camera frame
+    /// two or more times; finding the person again every time made exports twice as slow. Holding
+    /// the buffer keeps it from being reused for another frame.
+    private var segmentedBuffer: CVPixelBuffer?
+    private var segmentedMask: CIImage?
 
     func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {}
 
@@ -141,10 +146,16 @@ final class StudioCompositor: NSObject, AVVideoCompositing {
             if state.project.style.cameraAutoFrame {
                 updateFaceCenter(buffer)
             }
-            if state.project.style.cameraRemoveBackground {
+            if state.project.style.separatesPerson {
                 let handler = VNImageRequestHandler(cvPixelBuffer: buffer, options: [:])
-                if (try? handler.perform([segmentation])) != nil, let mask = segmentation.results?.first?.pixelBuffer {
+                if buffer === segmentedBuffer, let segmentedMask {
+                    cameraMask = segmentedMask
+                } else if (try? handler.perform([segmentation])) != nil, let mask = segmentation.results?.first?.pixelBuffer {
                     cameraMask = CIImage(cvPixelBuffer: mask)
+                    segmentedBuffer = buffer
+                    segmentedMask = cameraMask
+                } else {
+                    cameraMask = lastCamera?.mask
                 }
             }
         }
@@ -425,10 +436,15 @@ enum CompositionBuilder {
         perClip(compMic, base: style.muteMicrophone ? 0 : style.microphoneVolume)
         if let musicTrack {
             let p = AVMutableAudioMixInputParameters(track: musicTrack)
-            p.setVolume(Float(style.backgroundMusicVolume * master), at: .zero)
+            let volume = style.backgroundMusicVolume * master
+            p.setVolume(Float(volume), at: .zero)
             let fade = min(2.0, outputDuration / 4)
-            p.setVolumeRamp(fromStartVolume: Float(style.backgroundMusicVolume * master), toEndVolume: 0,
-                            timeRange: CMTimeRange(start: time(outputDuration - fade), duration: time(fade)))
+            let speech = style.duckMusic ? await MusicDucking.spans(state: state) : []
+            let points = MusicDucking.envelope(spans: speech, low: pow(10, -style.duckMusicBy / 20), duration: outputDuration, fade: fade)
+            for (a, b) in zip(points, points.dropFirst()) {
+                p.setVolumeRamp(fromStartVolume: Float(volume * a.level), toEndVolume: Float(volume * b.level),
+                                timeRange: CMTimeRange(start: time(a.t), end: time(b.t)))
+            }
             params.append(p)
         }
         for track in clickTracks {

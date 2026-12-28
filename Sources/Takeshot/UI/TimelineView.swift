@@ -9,6 +9,8 @@ import SwiftUI
 /// under the mouse (the playhead stays put); clicking moves the playhead there.
 struct EditorTimeline: View {
     @ObservedObject var model: EditorModel
+    /// Row heights: 1 = the usual ones. Dragging the timeline's top edge changes it.
+    var scale: Double = 1
     /// 1 = whole edit fits the visible width.
     // Dev hook: TAKESHOT_TEST_TIMELINE_ZOOM=<1…30> opens the timeline zoomed in.
     @State private var zoomLevel: Double = ProcessInfo.processInfo.environment["TAKESHOT_TEST_TIMELINE_ZOOM"].flatMap(Double.init).map { min(max($0, 1), 30) } ?? 1
@@ -55,18 +57,26 @@ struct EditorTimeline: View {
     }
 
     private let rulerHeight: CGFloat = 22
-    private let clipHeight: CGFloat = 64
-    private let zoomHeight: CGFloat = 34
-    private let overlayHeight: CGFloat = 28
-    private let captionHeight: CGFloat = 22
+    private var clipHeight: CGFloat { (64 * scale).rounded() }
+    private var zoomHeight: CGFloat { (34 * scale).rounded() }
+    private var overlayHeight: CGFloat { (28 * scale).rounded() }
+    private var captionHeight: CGFloat { (22 * scale).rounded() }
     private let gutter: CGFloat = 12
-    private static let annotationHeight: CGFloat = 24
+    private var annotationHeight: CGFloat { (24 * scale).rounded() }
 
-    /// Height of the rows that aren't always the same: annotations (a row for each one shown at
-    /// the same time, up to five), the camera layout row and the title card row.
-    static func extraRowsHeight(_ project: Project) -> CGFloat {
-        let layoutRow: CGFloat = project.hasCameraVideo || !project.layouts.isEmpty ? 28 + 4 : 0
-        return CGFloat(Annotation.lanes(project.annotations).count) * (annotationHeight + 4) + layoutRow + 28 + 4
+    private static func hasLayoutRow(_ project: Project) -> Bool { project.hasCameraVideo || !project.layouts.isEmpty }
+
+    /// The rows' own height at scale 1, without the space between them: clips, zooms, overlays, captions and
+    /// title cards, plus the rows that aren't always there: annotations (a row for each one shown at the
+    /// same time, up to five) and the camera layouts.
+    static func scalingHeight(_ project: Project) -> CGFloat {
+        64 + 34 + 28 + 22 + 28 + (hasLayoutRow(project) ? 28 : 0) + CGFloat(Annotation.lanes(project.annotations).count) * 24
+    }
+
+    /// The whole timeline: header, ruler, scroller and the space between the rows stay the same size.
+    static func height(_ project: Project, scale: Double) -> CGFloat {
+        let gaps = 4 * CGFloat(1 + (hasLayoutRow(project) ? 1 : 0) + Annotation.lanes(project.annotations).count)
+        return (106 + gaps + scalingHeight(project) * scale).rounded(.up)
     }
 
     var body: some View {
@@ -171,11 +181,11 @@ struct EditorTimeline: View {
         y += zoomHeight + spacing
         let lanes = Annotation.lanes(model.project.annotations)
         for a in model.project.annotations {
-            var f = span(a.start, a.end, Self.annotationHeight)
-            f.origin.y += CGFloat(lanes.lane[a.id] ?? 0) * (Self.annotationHeight + spacing)
+            var f = span(a.start, a.end, annotationHeight)
+            f.origin.y += CGFloat(lanes.lane[a.id] ?? 0) * (annotationHeight + spacing)
             result.append((.annotation(a.id), f))
         }
-        y += CGFloat(lanes.count) * (Self.annotationHeight + spacing)
+        y += CGFloat(lanes.count) * (annotationHeight + spacing)
         for m in model.project.masks { result.append((.mask(m.id), span(m.start, m.end, overlayHeight))) }
         y += overlayHeight + spacing
         if model.project.hasCameraVideo || !model.project.layouts.isEmpty {
@@ -365,7 +375,8 @@ struct EditorTimeline: View {
             if model.project.zoomRanges.isEmpty {
                 Text("Click to add zoom")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
-                    .offset(x: gutter + 8, y: 10)
+                    .frame(height: zoomHeight)
+                    .offset(x: gutter + 8)
                     .allowsHitTesting(false)
             }
             ForEach(model.project.zoomRanges) { range in
@@ -373,7 +384,7 @@ struct EditorTimeline: View {
                     start: range.start, end: range.end, height: zoomHeight,
                     color: range.disabled ? TrackColor.caption : TrackColor.zoom,
                     item: .zoom(range.id),
-                    label: "\(String(format: "%.1fx", range.scale)) \(range.mode == .auto ? "Auto" : "Manual")\(range.instant ? " · Instant" : "")",
+                    label: "\(range.scaleLabel) \(range.mode == .auto ? "Auto" : "Manual")\(range.instant ? " · Instant" : "")",
                     icon: "plus.magnifyingglass",
                     overhang: true,
                     update: { s, e in model.updateZoom(range.id, coalesce: "drag") { $0.start = s; $0.end = e } }
@@ -389,13 +400,13 @@ struct EditorTimeline: View {
         return ZStack(alignment: .topLeading) {
             Color.clear.allowsHitTesting(false)
             ForEach(model.project.annotations) { a in
-                rangeBlock(start: a.start, end: a.end, height: Self.annotationHeight, color: TrackColor.annotation,
+                rangeBlock(start: a.start, end: a.end, height: annotationHeight, color: TrackColor.annotation,
                            item: .annotation(a.id), label: a.label, icon: a.kind.icon,
                            update: { s, e in model.updateAnnotation(a.id, coalesce: "drag") { $0.start = s; $0.end = e } })
-                    .offset(y: CGFloat(lanes.lane[a.id] ?? 0) * (Self.annotationHeight + 4))
+                    .offset(y: CGFloat(lanes.lane[a.id] ?? 0) * (annotationHeight + 4))
             }
         }
-        .frame(height: CGFloat(lanes.count) * (Self.annotationHeight + 4) - 4)
+        .frame(height: CGFloat(lanes.count) * (annotationHeight + 4) - 4)
     }
 
     private var overlayTrack: some View {
@@ -428,7 +439,7 @@ struct EditorTimeline: View {
         ZStack(alignment: .topLeading) {
             ForEach(model.project.captions) { caption in
                 rangeBlock(start: caption.start, end: caption.end, height: captionHeight, color: TrackColor.caption,
-                           item: .caption(caption.id), label: caption.text, icon: "captions.bubble",
+                           item: .caption(caption.id), label: model.renderState.captions.first { $0.id == caption.id }?.text ?? caption.text, icon: "captions.bubble",
                            update: { s, e in model.updateCaptionTiming(caption.id, coalesce: "drag", start: s, end: e) })
             }
         }

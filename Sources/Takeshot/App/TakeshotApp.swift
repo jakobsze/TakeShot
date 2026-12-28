@@ -10,6 +10,7 @@ struct MenuBarActions {
     var recordDisplay: () -> Void
     var recordWindow: () -> Void
     var recordArea: () -> Void
+    var recordPhone: () -> Void
     var showPreviousRecordings: () -> Void
     var showSettings: () -> Void
 }
@@ -48,13 +49,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
+        VideoImporter.discardUnfinished()
         // With the speech model still loaded, the normal exit crashes in whisper.cpp's cleanup.
         if WhisperTranscriber.isRunning { _exit(0) }
     }
 
-    /// `takeshot://` automation links (see `URLCommands`).
+    /// `takeshot://` automation links (see `URLCommands`), and videos from Finder or dropped on the Dock icon.
     func application(_ application: NSApplication, open urls: [URL]) {
-        for url in urls { URLCommands.handle(url) }
+        let videos = urls.filter(\.isFileURL)
+        if !videos.isEmpty { VideoOpener.shared.open(videos) }
+        for url in urls where !url.isFileURL { URLCommands.handle(url) }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -63,6 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if DebugHooks.runIfRequested() || TestHarness.runIfRequested() { return }
         NSApp.setActivationPolicy(AppSettings.shared.showInDock ? .regular : .accessory)
         AppUpdater.shared.start()
+        AIServer.shared.update()
         if ProcessInfo.processInfo.environment["TAKESHOT_CHECK_UPDATES"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { AppUpdater.shared.checkForUpdates() }
         }
@@ -121,7 +126,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         setUpStatusItem()
         installPillAutoHide()
+        openPillIfMissing()
         if ProcessInfo.processInfo.environment["TAKESHOT_TEST_PILL"] == "1" { runPillSelfTest() }
+    }
+
+    /// Started by opening a file (or a link), SwiftUI doesn't create the first window: no pill, no
+    /// menu actions, and the file would wait forever.
+    private func openPillIfMissing(attempt: Int = 1) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            guard self.mainWindow == nil, attempt <= 5 else { return }
+            NSLog("AppDelegate: no recording pill after launch, opening it (\(attempt))")
+            EnvironmentValues().openWindow(id: TakeshotApp.pillID)
+            self.openPillIfMissing(attempt: attempt + 1)
+        }
     }
 
     func hideMainWindow() {
@@ -444,11 +461,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(makeItem("Record Display", action: #selector(recordDisplay)))
         menu.addItem(makeItem("Record Window", action: #selector(recordWindow)))
         menu.addItem(makeItem("Record Area", action: #selector(recordArea)))
+        menu.addItem(makeItem("Record iPhone", action: #selector(recordPhone)))
         menu.addItem(.separator())
         let dockItem = makeItem("Show in Dock", action: #selector(toggleDockVisibility))
         dockItem.state = AppSettings.shared.showInDock ? .on : .off
         menu.addItem(dockItem)
         menu.addItem(.separator())
+        menu.addItem(makeItem("Open Video…", action: #selector(openVideo)))
         menu.addItem(makeItem("Recordings…", action: #selector(showPreviousRecordings)))
         menu.addItem(makeItem("Settings…", action: #selector(showSettings)))
         menu.addItem(makeItem("Check for Updates…", action: #selector(checkForUpdates)))
@@ -477,12 +496,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.setActivationPolicy(.accessory)
         }
         stopAction = onStopRequested
+        VideoOpener.shared.isPaused = true
         statusItem?.menu = nil
         statusItem?.button?.image = Self.coloredSymbol("stop.circle.fill", color: .systemRed)
     }
 
     func exitRecordingMode() {
         stopAction = nil
+        VideoOpener.shared.isPaused = false
         if dockHiddenForRecording {
             dockHiddenForRecording = false
             NSApp.setActivationPolicy(.regular)
@@ -522,6 +543,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuActions?.recordArea()
     }
 
+    @objc private func recordPhone() {
+        menuActions?.recordPhone()
+    }
+
     @objc private func toggleDockVisibility() {
         AppSettings.shared.showInDock.toggle()
         applyIdleMenu()
@@ -537,6 +562,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func showSettings() {
         menuActions?.showSettings()
+    }
+
+    @objc private func openVideo() {
+        VideoOpener.shared.choose()
     }
 
     @objc private func showPreviousRecordings() {
@@ -588,12 +617,13 @@ struct FloatingBarWindowConfigurator: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
-@main
+/// Started by `Main` (AI/AIBridge.swift).
 struct TakeshotApp: App {
+    static let pillID = "pill"
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup(id: Self.pillID) {
             RecordControlBar()
                 .background(FloatingBarWindowConfigurator())
         }
@@ -608,6 +638,8 @@ struct TakeshotApp: App {
                 Button("Check for Updates…") { AppUpdater.shared.checkForUpdates() }
             }
             CommandGroup(after: .newItem) {
+                Button("Open Video…") { VideoOpener.shared.choose() }
+                    .keyboardShortcut("o", modifiers: .command)
                 RecordingsMenuButton()
             }
         }
@@ -625,6 +657,8 @@ struct TakeshotApp: App {
             ProjectsWindow().appStyle()
         }
         .defaultSize(width: 900, height: 620)
+        // Otherwise it pops up whenever a file is opened from Finder.
+        .handlesExternalEvents(matching: [])
 
         Settings {
             SettingsView().appStyle()

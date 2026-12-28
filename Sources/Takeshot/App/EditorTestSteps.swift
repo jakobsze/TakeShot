@@ -8,7 +8,10 @@ import Carbon
 /// a report of what the main preview shows.
 @MainActor
 enum EditorTestSteps {
-    static func run(_ step: String, window: NSWindow, model: EditorModel) async -> Bool {
+    static func run(_ step: String, window main: NSWindow, model: EditorModel) async -> Bool {
+        // An open sheet takes the clicks and keys; points are from its own top-left then.
+        let window = main.attachedSheet ?? main
+        if window !== main { acceptFirstClicks(in: window) }
         if let t = value(step, "wait:") {
             try? await Task.sleep(nanoseconds: UInt64((Double(t) ?? 0) * 1_000_000_000))
             return true
@@ -22,6 +25,15 @@ enum EditorTestSteps {
             for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
                 if let e = NSEvent.mouseEvent(with: type, location: NSPoint(x: at[0], y: window.frame.height - at[1]), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                               windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) { NSApp.postEvent(e, atStart: false) }
+            }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            return true
+        }
+        // "double:x,y": a double-click there.
+        if let at = value(step, "double:")?.split(separator: ",").compactMap({ Double($0) }), at.count == 2 {
+            for (type, count) in [(NSEvent.EventType.leftMouseDown, 1), (.leftMouseUp, 1), (.leftMouseDown, 2), (.leftMouseUp, 2)] {
+                if let e = NSEvent.mouseEvent(with: type, location: NSPoint(x: at[0], y: window.frame.height - at[1]), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                              windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: count, pressure: 1) { window.sendEvent(e) }
             }
             try? await Task.sleep(nanoseconds: 300_000_000)
             return true
@@ -56,6 +68,17 @@ enum EditorTestSteps {
             try? await Task.sleep(nanoseconds: 60_000_000)
         }
         return true
+    }
+
+    /// The window may stay in the background, where views ignore the first click: accept it here.
+    static func acceptFirstClicks(in window: NSWindow) {
+        let yes: @convention(block) (AnyObject, NSEvent?) -> Bool = { _, _ in true }
+        guard let m = class_getInstanceMethod(NSView.self, #selector(NSView.acceptsFirstMouse(for:))) else { return }
+        var views: [NSView] = [window.contentView?.superview ?? window.contentView].compactMap { $0 }
+        while let v = views.popLast() {
+            class_replaceMethod(type(of: v), #selector(NSView.acceptsFirstMouse(for:)), imp_implementationWithBlock(yes), method_getTypeEncoding(m))
+            views += v.subviews
+        }
     }
 
     /// Settings → Shortcuts with a throwaway store, in a window off the screen: sets, refuses, clears.

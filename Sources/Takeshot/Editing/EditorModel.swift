@@ -43,6 +43,7 @@ final class EditorModel: ObservableObject {
     }
     private var waveformScale: Float = 1
     @Published var busyMessage: String?
+    @Published var showPrivateDetails = false
     @Published var errorMessage: String?
     @Published private(set) var canUndo = false
     @Published private(set) var canRedo = false
@@ -77,7 +78,7 @@ final class EditorModel: ObservableObject {
         let (log, images) = RenderAssets.loadRecordedCursors(folder: folder)
         let asset = AVURLAsset(url: folder.appendingPathComponent(project.screenFileName))
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
-            throw NSError(domain: "Editor", code: 1, userInfo: [NSLocalizedDescriptionKey: "screen.mov has no video track"])
+            throw NSError(domain: "Editor", code: 1, userInfo: [NSLocalizedDescriptionKey: "The recording has no video track"])
         }
         let size = try await track.load(.naturalSize)
         let model = EditorModel(folder: folder, project: project, events: events, cursorLog: log, cursorImages: images, recordingSize: size)
@@ -383,6 +384,7 @@ final class EditorModel: ObservableObject {
             || sa.masterVolume != sb.masterVolume || sa.microphoneVolume != sb.microphoneVolume || sa.systemAudioVolume != sb.systemAudioVolume
             || sa.muteMicrophone != sb.muteMicrophone || sa.muteSystemAudio != sb.muteSystemAudio || sa.improveMicrophone != sb.improveMicrophone
             || sa.backgroundMusicPath != sb.backgroundMusicPath || sa.backgroundMusicVolume != sb.backgroundMusicVolume || sa.muteBackgroundMusic != sb.muteBackgroundMusic
+            || sa.duckMusic != sb.duckMusic || sa.duckMusicBy != sb.duckMusicBy
             || sa.clickSound != sb.clickSound || sa.clickSoundVolume != sb.clickSoundVolume || sa.hideCursor != sb.hideCursor
             || (sa.clickSound && (sa.removeCursorShake != sb.removeCursorShake))
     }
@@ -780,16 +782,19 @@ final class EditorModel: ObservableObject {
             errorMessage = "No audio waveform available for this recording."
             return
         }
-        let spans = AudioTools.silences(peaks: waveform, thresholdDb: thresholdDb, minDuration: minDuration)
-        let pad = 0.15
+        let spans = silentSpans(thresholdDb: thresholdDb, minDuration: minDuration)
         mutate { p in
-            for (a, b) in spans.reversed() {
-                self.cut(&p, from: a + pad, to: b - pad)
-            }
+            for (a, b) in spans.reversed() { self.cut(&p, from: a, to: b) }
         }
         seek(to: min(playhead, duration))
         busyMessage = nil
         if spans.isEmpty { errorMessage = "No silences longer than \(String(format: "%.1f", minDuration))s found." }
+    }
+
+    /// Quiet parts, in source time, leaving a little of each so speech doesn't run together.
+    func silentSpans(thresholdDb: Double, minDuration: Double) -> [(Double, Double)] {
+        let pad = 0.15
+        return AudioTools.silences(peaks: waveform, thresholdDb: thresholdDb, minDuration: minDuration).map { ($0.0 + pad, $0.1 - pad) }
     }
 
     func speedUpTyping(factor: Double) {
@@ -803,6 +808,36 @@ final class EditorModel: ObservableObject {
                 self.setSpeed(&p, from: a, to: b + 0.3, speed: factor)
             }
         }
+    }
+
+    // MARK: - For AI apps (`AITools`)
+
+    /// Cuts source spans in one undo step.
+    func cutSpans(_ spans: [(Double, Double)]) {
+        mutate { p in
+            for (a, b) in spans { self.cut(&p, from: a, to: b) }
+        }
+        seek(to: min(playhead, project.clipMap.outputDuration))
+    }
+
+    /// Sets the speed of source spans in one undo step.
+    func setSpeed(_ speed: Double, spans: [(Double, Double)]) {
+        mutate { p in
+            for (a, b) in spans { self.setSpeed(&p, from: a, to: b, speed: speed) }
+        }
+    }
+
+    var typingSpans: [(Double, Double)] {
+        renderState.keys.typingRuns(events: events, offset: project.screenOffset).map { ($0.0, $0.1 + 0.3) }
+    }
+
+    /// The project exactly as it is now, ready to render. `renderState` follows an edit a moment later.
+    func freshState() async -> RenderState {
+        let project = liveProject ?? self.project
+        let folder = self.folder, events = self.events, log = cursorLog, images = cursorImages, arrow = defaultArrow, size = recordingSize
+        return await Task.detached(priority: .userInitiated) {
+            RenderState(project: project, folder: folder, events: events, cursorLog: log, cursorImages: images, defaultArrow: arrow, recordingSize: size)
+        }.value
     }
 
     // MARK: - Zoom ranges
@@ -879,6 +914,29 @@ final class EditorModel: ObservableObject {
         let mask = MaskRange(start: s, end: min(project.duration, s + 3), kind: kind)
         mutate { $0.masks.append(mask) }
         selection = .mask(mask.id)
+    }
+
+    /// Covers found private details, all in one undo step.
+    func cover(_ findings: [PrivateFinding], with kind: MaskKind) {
+        let masks = findings.flatMap(\.spans).map { span in
+            MaskRange(start: span.start, end: span.end, kind: kind, x: span.rect.minX, y: span.rect.minY, w: span.rect.width, h: span.rect.height)
+        }
+        guard !masks.isEmpty else { return }
+        mutate { $0.masks += masks }
+    }
+
+    /// The details that can be seen in the edited video: not only in parts cut out, and not already under a cover.
+    func uncovered(_ findings: [PrivateFinding]) -> [PrivateFinding] {
+        findings.compactMap { finding in
+            let spans = finding.spans.filter { span in
+                guard project.clips.contains(where: { $0.sourceStart < span.end && $0.sourceEnd > span.start }) else { return false }
+                return !project.masks.contains { mask in
+                    mask.kind != .highlight && mask.start <= span.start + 0.05 && mask.end >= span.end - 0.05
+                        && mask.rect.insetBy(dx: -0.004, dy: -0.004).contains(span.rect)
+                }
+            }
+            return spans.isEmpty ? nil : PrivateFinding(kind: finding.kind, text: finding.text, spans: spans, picture: finding.picture)
+        }
     }
 
     func updateMask(_ id: UUID, coalesce: String? = nil, _ change: (inout MaskRange) -> Void) {
@@ -1129,19 +1187,31 @@ final class EditorModel: ObservableObject {
     /// around the word (but never into the neighbouring words), so no partial
     /// syllables are left behind. Neighbouring selected words become one cut.
     func cutWords(_ ids: Set<UUID>) {
+        let spans = wordSpans(ids)
+        guard !spans.isEmpty else { return }
+        mutate { p in
+            for (a, b) in spans.reversed() { self.cut(&p, from: a, to: b) }
+        }
+        seek(to: min(playhead, duration))
+    }
+
+    private func wordSpans(_ ids: Set<UUID>) -> [(Double, Double)] {
         let words = transcriptWords
         var spans: [(Double, Double)] = []
         for (i, w) in words.enumerated() where ids.contains(w.id) {
             let previousEnd = i > 0 ? words[i - 1].end : 0
             let nextStart = i + 1 < words.count ? words[i + 1].start : project.duration
             let a = max(previousEnd, w.start - 0.08), b = min(nextStart, w.end + 0.08)
-            if let last = spans.last, a - last.1 < 0.25 { spans[spans.count - 1].1 = b } else { spans.append((a, b)) }
+            // One cut for words in a row, but never across a short word that stays.
+            if let last = spans.last, i > 0, ids.contains(words[i - 1].id), a - last.1 < 0.25 { spans[spans.count - 1].1 = b } else { spans.append((a, b)) }
         }
-        guard !spans.isEmpty else { return }
-        mutate { p in
-            for (a, b) in spans.reversed() { self.cut(&p, from: a, to: b) }
-        }
-        seek(to: min(playhead, duration))
+        return spans
+    }
+
+    /// Filler words still in the edit, in source time.
+    var fillerSpans: [(Double, Double)] {
+        let map = project.clipMap
+        return wordSpans(Set(transcriptWords.filter { $0.isFiller && map.outputTime(atSource: ($0.start + $0.end) / 2) != nil }.map(\.id)))
     }
 
     /// Cuts every filler word ("um", "uh"…) still in the edit. Returns how many.
@@ -1223,15 +1293,37 @@ final class EditorModel: ObservableObject {
 
     // MARK: - Presets & misc
 
-    func applyPreset(_ name: String) {
-        guard let preset = PresetStore.load(name: name) else { return }
+    /// Uses a music file. The first one in a recording with a voice gets quieter under it, and starts louder:
+    /// under speech that is about as loud as music was without this.
+    func setBackgroundMusic(_ url: URL) {
+        let voice = project.micSource != nil
         updateStyle { style in
-            let crop = style.cropRect
-            let music = style.backgroundMusicPath
-            style = preset
-            style.cropRect = crop
-            if preset.backgroundMusicPath == nil { style.backgroundMusicPath = music }
+            if style.backgroundMusicPath == nil, voice {
+                style.duckMusic = true
+                if style.backgroundMusicVolume == StyleConfig().backgroundMusicVolume { style.backgroundMusicVolume = 0.3 }
+            }
+            style.backgroundMusicPath = url.path
         }
+    }
+
+    func applyPreset(_ name: String) {
+        guard let next = style(project.style, applying: name) else { return }
+        updateStyle { $0 = next }
+    }
+
+    /// `old` with a saved preset applied; nil when there is no such preset.
+    func style(_ old: StyleConfig, applying name: String) -> StyleConfig? {
+        guard var style = PresetStore.load(name: name) else { return nil }
+        // A preset without music leaves the music, and how it sounds, as it is.
+        if style.backgroundMusicPath == nil, old.backgroundMusicPath != nil {
+            style.backgroundMusicPath = old.backgroundMusicPath
+            style.backgroundMusicVolume = old.backgroundMusicVolume
+            style.muteBackgroundMusic = old.muteBackgroundMusic
+            style.duckMusic = old.duckMusic
+            style.duckMusicBy = old.duckMusicBy
+        }
+        style.cropRect = old.cropRect
+        return style
     }
 
     /// Dev hook: TAKESHOT_TEST_LIVE_REFRESH=1 flips a visible setting a few
