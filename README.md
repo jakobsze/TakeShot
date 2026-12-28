@@ -25,7 +25,9 @@ video straight to your own Google Drive or Dropbox.
 
 ## See it in 36 seconds
 
-<a href=".github/media/takeshot-demo.mp4"><img src=".github/media/takeshot-demo.jpg" width="100%" alt="Play the Takeshot demo video: automatic zooms, private details covered, and an edit made by asking an AI app"></a>
+<img src=".github/media/takeshot-demo.gif" width="100%" alt="The Takeshot demo: automatic zooms, private details covered, an edit made by asking an AI app, and one recording in three shapes">
+
+[Download the video in full quality](https://github.com/jakobsze/TakeShot/raw/main/.github/media/takeshot-demo.mp4) (MP4, 4 MB)
 
 ## What it does
 
