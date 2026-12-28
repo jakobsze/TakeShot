@@ -181,8 +181,10 @@ After you allow Screen Recording, macOS may ask you to quit and reopen Takeshot.
 - [Guides](https://takeshot.co/guides.html): recording with sound, one window, your camera and more
 - [Report a problem or suggest a feature](https://github.com/jakobsze/TakeShot/issues)
 - [What's new](https://takeshot.co/changelog.html) and [privacy](https://takeshot.co/privacy.html)
+- [Report a security problem](SECURITY.md) privately
 
-Takeshot is free. If it saves you time, you can support its development:
+Takeshot is free for everyone, also at work. If it saves you time, you can support its development.
+**Using it at your company? Please consider a donation.** It isn't required, but it keeps the app going:
 
 <a href="https://buymeacoffee.com/touchdesign"><img src="https://img.buymeacoffee.com/button-api/?text=Buy%20me%20a%20coffee&emoji=&slug=touchdesign&button_colour=FF4800&font_colour=ffffff&font_family=Poppins&outline_colour=000000&coffee_colour=ffffff" alt="Buy me a coffee" height="44"></a>
 
@@ -197,6 +199,12 @@ make install   # also copies it to /Applications and launches it
 
 The Makefile signs with your Developer ID or Apple Development certificate if you have one, and
 falls back to ad-hoc signing otherwise (macOS then asks for permissions again after each rebuild).
+
+## Licence
+
+- **The app:** free to use for any purpose, including in a company and for paid client work.
+- **The source code:** [PolyForm Noncommercial 1.0.0](LICENSE.md). Read it, change it and share it for noncommercial
+  purposes. For commercial use of the code, ask first.
 
 ## Acknowledgements
 
