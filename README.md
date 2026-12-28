@@ -23,9 +23,9 @@
 No account, no watermark, no time limit. Nothing is uploaded unless you click Upload, which sends the
 video straight to your own Google Drive or Dropbox.
 
-## See it in 23 seconds
+## See it in 36 seconds
 
-<a href=".github/media/takeshot-demo.mp4"><img src=".github/media/takeshot-demo.jpg" width="100%" alt="Play the Takeshot demo video"></a>
+<a href=".github/media/takeshot-demo.mp4"><img src=".github/media/takeshot-demo.jpg" width="100%" alt="Play the Takeshot demo video: automatic zooms, private details covered, and an edit made by asking an AI app"></a>
 
 ## What it does
 
